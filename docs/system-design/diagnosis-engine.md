@@ -22,7 +22,7 @@ Availability classes used in this document:
 Guarantees, all enforced in code:
 
 1. **Scope.** Only evidence of the Run's resolved workload UID and the supported source catalog can enter a context. Rows of another UID or catalog cannot enter messages or pins.
-2. **Fail closed before send.** If a required observation cannot be sent in full under the egress policy and byte budget, the Analysis ends `insufficient_evidence` with no HTTP request.
+2. **Fail closed before send.** If the required evidence cannot be sent under the egress policy and byte budget (e06: every selected required target in full; engine: at least one entry per non-waived required slot), the Analysis ends `insufficient_evidence` with no HTTP request.
 3. **Closed output.** The model answers with one `RCAAdvice/v1` object. The contract has no scope, parameter, endpoint or action field, so the model cannot request an action. A `candidate_template_id` is an advisory label.
 4. **Exact citations.** Every `E`/`K` alias in an accepted answer was sent in this context and still resolves to the same stored evidence or runbook chunk, with the same hashes.
 5. **Family discipline.** `supported` is allowed only for an eligible family and needs cited evidence from that family's required slots. Runbooks alone cannot support a finding.
@@ -98,7 +98,7 @@ The catalog `standard_v1` has 12 fixed slots. Each slot maps to one **source cla
 Two more inputs matter for diagnosis:
 
 - **Locators and digests.** `investigations/locators.py` `project` turns a stored payload into citable entries of kind `field`, `event`, `log_segment`, `series` or `sample`. The locator key is `"v1_" + sha256(["locator_v1", kind, identity])` and never uses array offsets. Two entries with the same identity and different values are `ambiguous` and are never sent. The entry digest is `sha256(canonical(value))`. Citation resolution compares these values.
-- **Time relation.** Each slot carries `within_requested_window`, `extends_after_window`, `not_captured` or `current_observation`. Anything other than `within_requested_window` becomes the context limitation `time_relation_<value>:<slot>`. A Run question that is not operator-authored adds `request_not_operator_authored`.
+- **Time relation.** Each slot carries `within_requested_window`, `extends_after_window`, `not_captured` or `current_observation`. For a slot with entries, anything other than `within_requested_window` becomes the context limitation `time_relation_<value>:<slot>`. A Run question that is not operator-authored adds `request_not_operator_authored`.
 
 ## Family matrix and eligibility
 
@@ -177,9 +177,9 @@ The trusted egress policy (`diagnosis/egress.py`, example `config/diagnosis-egre
 | `allowed_source_classes` | Deny by default; ≤ 8 classes. The example policy allows none |
 | `max_message_bytes` | 1 to 131,072 |
 | `max_target_bytes` | 256 to 65,536 and not above `max_message_bytes` |
-| `deny_patterns` | ≤ 20 named regexes (lowercase identifier names, valid UTF-8, no control characters). `scan` returns only the first matching pattern name |
+| `deny_patterns` | ≤ 20 named regexes (lowercase identifier names; each regex 1 to 512 characters, valid UTF-8, no control characters). `scan` returns only the first matching pattern name |
 
-The policy is an allowlist plus operator-supplied deny patterns. It is not a general secret detector; stored evidence is already redacted at collection (`redaction_policy_version="v1"`, see [intake-and-evidence.md](intake-and-evidence.md)).
+The policy file itself is capped at 64 KiB. The policy is an allowlist plus operator-supplied deny patterns. It is not a general secret detector; stored evidence is already redacted at collection (`redaction_policy_version="v1"`, see [intake-and-evidence.md](intake-and-evidence.md)).
 
 ### Budgets and fixed bounds
 
@@ -203,7 +203,8 @@ policy missing                                           -> policy_missing
 policy version or digest differs from the context        -> policy_changed
 profile identity differs                                 -> profile_identity_changed
 destination differs                                      -> destination_mismatch
-repair without reserve, feedback > 2048 B or > 10 lines  -> repair_unavailable
+repair without reserve, feedback missing or empty,
+  feedback > 2048 B or > 10 lines                        -> repair_unavailable
 messages are not exactly [system, user]                  -> message_shape_invalid
 any used source class not allowed                        -> source_class_denied
 deny pattern in request text, target values/labels/identities,
@@ -216,7 +217,7 @@ The worker runs it twice: once in `_prepare`, and again inside `_reserve`, where
 
 ## Context profiles
 
-`DIAGNOSIS_CONTEXT_PROFILE` selects how the context is built. It is read by both API and worker (`diagnosis/settings.py`); any value other than `e06` or `engine` makes the deployment `configuration_invalid`.
+`DIAGNOSIS_CONTEXT_PROFILE` selects how the context is built. It is read by both API and worker (`diagnosis/settings.py`); unset or empty means `e06`, and any other value than `e06` or `engine` makes the deployment `configuration_invalid`.
 
 | Profile | Builder | Versions | Status |
 | --- | --- | --- | --- |
@@ -225,7 +226,7 @@ The worker runs it twice: once in `_prepare`, and again inside `_reserve`, where
 
 Shared by both profiles: the family matrix (the engine adds the restart waiver), the egress allowlist and deny scan, the alias space, byte budgets and repair reserve, `PreparedContext/v1` as the stored shape, the unchanged validator, the citation resolver and the durable lifecycle. Pending and image-pull stay manual-only, an ineligible family cannot be supported, and findings cite only aliases that were sent.
 
-**Identity.** The profile is part of the deployment identity. The engine identity reports its own `prompt_version` and `context_version` and adds `context_profile` and `engine_version`, so a qualification of one profile never qualifies the other. The e06 identity is unchanged by the engine's existence, so switching back is the rollback. Stored contexts and results record the versions of the profile that built them.
+**Identity.** The profile is part of the deployment identity. The engine identity reports its own `prompt_version` and `context_version` and adds `context_profile` and `engine_version`, so a qualification of one profile never qualifies the other. The e06 identity is unchanged by the engine's existence, so switching back is the rollback. A prepared context and its `RCAResult/v1` record the versions of the profile that built them. Two records still carry the e06 constants under the engine profile: a `ContextInsufficiency/v1` (built by the shared `context._insufficient`) and the `versions` field of `PreparedContext.record()`, the summary that stays after termination; its `sent_coverage.versions` holds the engine versions.
 
 **Parity with the offline loop.** The offline replay (`scripts/engine_loop/pipeline.py`, configuration B4) calls the same `engine.path.prepare`. A replayed bundle and a stored Run with the same evidence produce the same context digest; the parity test `services/backend/tests/test_engine_product_parity.py` checks this ([#166](https://github.com/pho-veteran/cloudops-copilot/pull/166)). `prepare` exposes ablation switches (`show_signals`, `show_hypotheses`, `signal_relevance`, `soft_budget`, `prompt_version`); the product uses the defaults only.
 
@@ -234,10 +235,10 @@ Shared by both profiles: the family matrix (the engine adds the restart waiver),
 - `PreparedContext.digest` is SHA-256 over versions, `policy_digest`, scope, request source and text, the sent manifest (coverage, families, targets, omissions, limitations, runbooks) and the exact messages. `record()` is a persistence summary without request text or target values.
 - `InsufficientContext` is persisted as `ContextInsufficiency/v1`. Its digest covers versions, `policy_digest`, reason, scope, coverage, families, omissions and limitations; its `record()` keeps `request_source` and `request_present` without the text.
 - Each target keeps the exact projected `identity`, value, locator, source key, source class, Evidence SHA-256, entry digest, time relation, coverage status and `family_slots`. Metric samples therefore keep their series labels and timestamp. Identities go through the same deny scan as values.
-- `context.recomputed_digest(context)` recomputes a retained snapshot's digest at its recorded versions, including the engine manifest shape ([#169](https://github.com/pho-veteran/cloudops-copilot/pull/169)). The stored digest is not validated on load; trusted evaluation tooling (`scripts/e10_campaign.py`) uses this to bind a snapshot to the digest a result recorded.
+- `context.recomputed_digest(context)` recomputes a retained snapshot's digest from its content, using the current version constants at the top level and, for an engine snapshot, the engine manifest shape with its recorded versions ([#169](https://github.com/pho-veteran/cloudops-copilot/pull/169)). The stored digest is not validated on load; trusted evaluation tooling (`scripts/e10_campaign.py`) uses this to bind a snapshot to the digest a result recorded.
 - `build` reloads the Knowledge selection from its persisted analysis consumer and matching `analysis_identity`. A manual selection, or another analysis's selection, returns `analysis_selection_mismatch` without a send.
 
-Closed insufficiency reasons (both profiles): `scope_unavailable`, `analysis_selection_mismatch`, `request_not_captured`, `request_content_denied`, `policy_denies_required_class`, `message_shape_invalid`, `request_exceeds_budget`, `no_evidence`, `no_eligible_family`, `required_alias_space_exceeded`, `required_target_too_large`, `required_content_denied`, `required_targets_exceed_budget`. Closed omission codes: `content_denied`, `target_too_large`, `alias_space_omitted`, `budget_omitted`.
+Closed insufficiency reasons: `scope_unavailable`, `analysis_selection_mismatch`, `request_not_captured`, `request_content_denied`, `policy_denies_required_class`, `message_shape_invalid`, `no_evidence`, `no_eligible_family`, `required_content_denied`, `required_targets_exceed_budget` (both profiles), plus `request_exceeds_budget`, `required_alias_space_exceeded` and `required_target_too_large` (e06 only). Closed omission codes: `content_denied`, `target_too_large`, `alias_space_omitted`, `budget_omitted`.
 
 ## Product context path (e06.context/v3)
 
@@ -311,10 +312,10 @@ otherwise PreparedContext(repair_available = bytes <= budget - 4096)
 | `source_coverage` | The envelope-only `run.request` row (`source_class="operator_request"`) followed by all 12 slots |
 | `families` | The family matrix |
 | `required_targets`, `optional_targets` | `alias`, `source_key`, `locator.kind`, `identity`, `value`, `time_relation`, `coverage_status`, `family_slots` |
-| `runbooks` | Alias, selection ID, reference, title, heading path, content, size |
+| `runbooks` | Alias, selection ID, reference, title, heading path, content, size, truncated flag |
 | `limitations` | Closed limitation strings |
 
-Evidence IDs, digests, opaque locator keys and byte counts stay in the stored context and the validator; the model answers with aliases. `e06.context/v3` keeps every selected value, identity, source, alias, coverage field and locator kind on the wire.
+Evidence IDs, labels, source classes, digests, opaque locator keys and byte counts stay in the stored context and the validator; the model answers with aliases. `e06.context/v3` keeps every selected value, identity, source, alias, coverage field and locator kind on the wire.
 
 The system prompt rules (`context.SYSTEM_PROMPT`, `e06.rca_prompt/v3`):
 
@@ -350,7 +351,7 @@ SlotMaterial (stored, redacted evidence)
 
 | Source | Signals | Derivation |
 | --- | --- | --- |
-| State, containers | `termination_reason`, `exit_code`, `waiting_reason`, `restart_count`, `init_container_failing` | From `last_state/terminated/*`, `state/terminated/*`, `state/waiting/reason`, `restart_count` per container (also the flat fixture shape). `restart_count` is the maximum positive count. An init container with any of these facts is `init_container_failing` |
+| State, containers | `termination_reason`, `exit_code`, `waiting_reason`, `restart_count`, `init_container_failing` | From `last_state/terminated/*`, `state/terminated/*`, `state/waiting/reason`, `restart_count` per container (also the flat fixture shape). `restart_count` is the maximum positive count. An init container with a termination reason, a waiting reason or a positive restart count is `init_container_failing` |
 | State, Pods and Deployment | `pod_pending`, `unschedulable`, `deployment_unavailable`, `memory_limit` | Pod `status`/`phase == pending`; `reason == unschedulable` or `scheduled == false`; Deployment condition `Available` with status `false`; container memory limits from the template |
 | Events | `event_group`, `event_oom`, `event_backoff_restart`, `event_image_pull`, `event_insufficient`, `event_probe_failed`, `event_failed_scheduling`, `event_backoff`, `event_failed`, `event_warning` | Groups by `reason` with object and total counts. Reason map: `FailedScheduling`, `OOMKilling`, `BackOff`, `Failed`, `Unhealthy`, `ErrImagePull`, `ImagePullBackOff`. Message regexes, for example `oom\|out of memory\|memory limit`, `back-off restarting\|crashloop`, `insufficient (cpu\|memory)\|untolerated taint\|...`, `probe failed\|readiness probe\|liveness probe` |
 | Logs (current and previous) | `log_lines`, `log_templates`, `log_oom`, `log_startup_failure`, `log_error` | Each line loses its leading timestamp, then hex, long hex IDs, ISO timestamps and digits are masked to `<n>` (≤ 160 characters) to form a template. Each template gets the first matching class: OOM words, startup-failure words (`fatal`, `missing`, `address already in use`, `traceback`, `panic`, `configuration error`, ...), then generic `error\|failed\|failure` |
@@ -417,7 +418,7 @@ The detector also chooses the engine profile's Knowledge query (`engine.path.gui
 - A deny-pattern match on value, label or identity fails the build with `required_content_denied` for a required slot, and is omitted as `content_denied` for an optional one.
 - A non-log entry whose canonical value exceeds `max_target_bytes` is omitted as `target_too_large`. A rendered line longer than `max_target_bytes` is cut and ends with `…`.
 
-**Compact rendering.** Each candidate is one line, `E### <slot> <rendered value>`:
+**Compact rendering.** Each candidate is one line, `E### <slot> <rendered value>`, where `<slot>` drops the `kubernetes.` prefix:
 
 | Kind | Rendering |
 | --- | --- |
@@ -451,9 +452,10 @@ for candidate in remaining, sorted by relevance / sqrt(cost), then relevance, th
 order final lines by slot catalog order, kind, line; assign E001...
 add runbook chunks while the whole message <= budget - 4096
 final message > budget                         -> required_targets_exceed_budget
+messages fail serialization                    -> message_shape_invalid
 ```
 
-`SOFT_BUDGET_BYTES = 16384` bounds evidence lines. Runbooks are fitted against the hard budget minus the repair reserve, so a context with runbooks can exceed 16 KB. Every omitted entry is counted per slot in `sent_coverage` and shown to the model as `OMITTED (not sent, lower relevance or budget): slot=count, ...`. Nothing is dropped silently, and a required slot always sends at least one entry unless it is waived.
+`SOFT_BUDGET_BYTES = 16384` bounds evidence lines. Runbooks are fitted against the hard budget minus the repair reserve, so a context with runbooks can exceed 16 KB. Every rule or budget omission is counted per slot in `sent_coverage` and shown to the model as `OMITTED (not sent, lower relevance or budget): slot=count, ...`; ambiguous entries are counted in `sent_coverage` only, and content-denied or too-large entries are recorded in `omissions`. Nothing is dropped silently, and a required slot always sends at least one entry unless it is waived.
 
 **User message layout.**
 
@@ -560,7 +562,7 @@ A trusted, secret-free JSON profile (`diagnosis/profile.py`, example `config/dia
 | `mode` | `disabled` makes no call and does not read the credential; a missing profile path is unconfigured. `evaluation_only` and `operational` are transport modes; qualification is separate |
 | `base_url` | API root; exactly one `/chat/completions` is appended; an existing `/v1`, `/v1beta` or `/api/v1` is kept |
 | Transport security | HTTPS required except an explicitly flagged loopback host (`localhost`, `127.0.0.1`, `::1`). TLS verification cannot be disabled; `tls.ca_file` replaces the trust store (relative paths resolve against the profile file). Only the `proxy` field is used; ambient proxy variables and netrc are ignored (`trust_env=False`). No redirects. `Accept-Encoding: identity`; a compressed response is rejected unread |
-| `output_limit.param` | Exactly one of `max_tokens`, `max_completion_tokens` or `omit`; `omit` needs `omit_policy_id`. Remote enforcement cannot be verified |
+| `output_limit.param` | Exactly one of `max_tokens`, `max_completion_tokens` or `omit`; `value` is 1 to 384,000 unless `omit`, which needs `omit_policy_id` and a null value. Remote enforcement cannot be verified |
 | Credential | Named environment variable, supplied to the worker process only |
 
 | Limit | Default | Range |
@@ -657,7 +659,7 @@ Every field is required (explicit empty lists and a nullable candidate) and extr
 5. normalize -> RCAResult/v1
 ```
 
-Exact resolution (`_resolve_evidence`) re-reads the Evidence, re-projects it and requires the same Run and incident scope, source key, Evidence SHA-256, payload version, locator, identity and full entry digest that were sent, with a non-ambiguous locator. Runbook aliases must match every hashed field of the pinned `KnowledgeRef`, including `selection_id`. A pinned old runbook version stays resolvable after reindexing; a current version is never substituted.
+Exact resolution (`_resolve_evidence`) re-reads the Evidence, re-projects it and requires the same Run and incident scope, source key, Evidence SHA-256, locator, identity and full entry digest that were sent, payload version 1, and a non-ambiguous locator. Runbook aliases must match every hashed field of the pinned `KnowledgeRef`, including `selection_id`. A pinned old runbook version stays resolvable after reindexing; a current version is never substituted.
 
 ### Repair
 
@@ -688,7 +690,7 @@ API and worker read the same trusted, secret-free inputs:
 | `DIAGNOSIS_QUALIFICATION_FILE` | Optional `DiagnosisQualification/v1` (≤ 64 KiB) |
 | `DIAGNOSIS_CONTEXT_PROFILE` | `e06` (default) or `engine`; anything else is `configuration_invalid` |
 
-Missing configuration makes no HTTP calls; invalid files fail closed as `configuration_invalid`. The optional `compose.diagnosis.yaml` overlay (`docker compose -f compose.yaml -f compose.diagnosis.yaml ...`) mounts `DIAGNOSIS_CONFIG_DIR` read-only at `/run/cloudops-diagnosis` in API and worker (files `profile.json`, `egress.json`), passes `DIAGNOSIS_CONTEXT_PROFILE` to both so they compute the same identity, reads the worker-only credential from `DIAGNOSIS_SECRET_ENV_FILE`, and uses `DIAGNOSIS_QUALIFICATION_PATH=/run/cloudops-diagnosis/qualification.json` when a qualification exists. Never put the credential in API responses, frontend variables, images, qualification files or committed `.env` files.
+Missing configuration makes no HTTP calls; invalid files fail closed as `configuration_invalid`. The optional `compose.diagnosis.yaml` overlay (`docker compose -f compose.yaml -f compose.diagnosis.yaml ...`) mounts `DIAGNOSIS_CONFIG_DIR` read-only at `/run/cloudops-diagnosis` in API and worker (files `profile.json`, `egress.json`), passes `DIAGNOSIS_CONTEXT_PROFILE` to both so they compute the same identity, reads the worker-only credential from `DIAGNOSIS_SECRET_ENV_FILE`, and passes `DIAGNOSIS_QUALIFICATION_PATH` (empty by default) as `DIAGNOSIS_QUALIFICATION_FILE`; set it to `/run/cloudops-diagnosis/qualification.json` when a qualification exists. Never put the credential in API responses, frontend variables, images, qualification files or committed `.env` files.
 
 **Deployment identity** (`settings.Deployment.identity`): `config_id`, `config_version`, `endpoint_label`, `behavior_digest`, `model`, `policy_digest`, `prompt_version`, `context_version`, `validator_version`, `lifecycle_version = e06.lifecycle/v1:calls3:repair1:deadline900`, plus `context_profile` and `engine_version` for the engine profile. The behaviour digest excludes activation mode, so promotion from evaluation to operational does not invalidate it; endpoint, model, wire, effort, budget, policy, prompt or context changes do.
 
@@ -841,7 +843,7 @@ Other e06 limits from code reading: `key_asc` keeps an arbitrary subset of a slo
 **Engine profile.**
 
 - Stages A and B use fixed English keyword classes and fixed weights fitted on lab datasets. Evidence outside those patterns gives no signal; the model can still answer from the EVIDENCE lines, but relevance ranking is weaker.
-- Only one entry per required slot is guaranteed; the rest compete for a 16 KB soft budget. A relevant entry with relevance below 1.0 is never sent.
+- Only one entry per required slot is guaranteed; the rest compete for a 16 KB soft budget. An entry with relevance below 1.0 is sent only as a required slot's floor entry.
 - The engine prompt tells the model to keep `ruled_out_hypotheses` empty, so engine findings do not rule out families.
 - The restart waiver covers only an empty current log with a usable previous log; other missing required slots still make a family ineligible.
 - The `downgrade` and `flag` consistency policies are offline only.

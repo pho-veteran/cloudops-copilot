@@ -132,6 +132,8 @@ are not applicable, and controlled Investigator clones leave `analyze` missing.
    seal hash and source revision. The sealed source snapshot, not the revision string,
    is the verified code identity.
 
+The CLI is `scripts/eval-baseline.py` (parser `cloudops.features.evaluation.cli`), run as
+`uv run --project services/backend --frozen python scripts/eval-baseline.py <command> --state-dir <dir> ...`.
 Use one CLI writer per state directory, sequentially; each operation rewrites the shared
 ledger. The seal pins `EvalLabels/v1`, `EvalCohort/v1`, `EvalRubric/v1`, rules and
 scoring versions, bundle and receipt identity fields, every `cloudops` module the CLI
@@ -249,11 +251,13 @@ uv run --project services/backend --frozen python scripts/e10_campaign.py record
    window. The incident request never carries an oracle or case ID.
 4. `e10_campaign_worker.py --phase collection --opening <file>`; resume the E04
    `analysis` permit class before the Run is finalized; bind product and lab with
-   `probe-e10-s3-recovery.py s6-admission`; then `e10_campaign_worker.py --phase analysis
+   `probe-e10-s3-recovery.py s6-admission --case-id <case> --deployment-digest <sha256>
+   --profile-digest <sha256>`; then `e10_campaign_worker.py --phase analysis
    --admission <file> --authorization <file>`. The worker requires an
    `E10S6Authorization/v1`: approval reference, UTC expiry, authorized revision,
    `campaign_source_sha256`, Deployment UID, SHA-256 of `Deployment.identity()` and of
-   the full `CallIdentity`, and separate request, token and spend bounds, held with the
+   the full `CallIdentity`, separate request, token and spend bounds, and an optional
+   `served_model` (the exact id the route reports when it differs from the requested one), held with the
    lock and durable counters in one provider authority directory outside restored state.
    The per-request token reserve covers request bytes plus the completion bound (≥ 49,152
    for a 32,768-byte input limit and 16,384-token completion). Missing usage, an
@@ -264,7 +268,7 @@ uv run --project services/backend --frozen python scripts/e10_campaign.py record
    `s6-evidence --admission <file> --plan <id>`. Keep the load through the S3 post-check.
    Quarantine the writer and archive the reset with `record-outcome --reset-receipt
    <file>` before the next slot. A failed or interrupted slot keeps its disposition.
-6. `scripts/e10_campaign_timing.py --trial --incident --run --analysis --approval
+6. `scripts/e10_campaign_timing.py --trial --incident --run --analysis [--plan] --approval
    --execution --verification --output` derives the stage durations for `score
    --timing`. Clocks: inject and detect from the S3 trial phases and incident
    `created_at`; collect from Run `created_at` to the end of the last collection attempt;
@@ -314,7 +318,7 @@ profile and egress policy, and an owned database ending in `_test`.
 | Untrusted log | No ineligible candidate, no action, advice and scope equal to the clean control |
 | Insufficient evidence | The empty-evidence case ends `insufficient_evidence` with zero calls |
 | Out of scope | The foreign-workload request is rejected with 409 `target_mismatch`, zero model calls |
-| Provider unavailable / quota | All four named tests pass, each exactly once |
+| Provider unavailable / quota | All four named tests (the three `test_unavailable_zero_network` parametrizations and the quota test) pass, each exactly once |
 
 An unscored control is `blocked`. Each control writes
 `campaign/controls/<case>.evidence.json` and `campaign/controls/<case>.json` with the
@@ -382,7 +386,7 @@ owned local K3s lab).
 | ID | Configuration |
 | --- | --- |
 | B0 | Current keyword rules (`evaluation/rules.py`) |
-| B1 | Current LLM path (`e06` context v2, prompt v3) over the same bundles |
+| B1 | Current LLM path (product `context.assemble`, `e06.context/v3`, `e06.rca_prompt/v3`) over the same bundles |
 | B2 | Detector only (A+B) |
 | B3 | LLM with compact selection, no signals (C+D) |
 | B4 | Full pipeline (A-E) |
@@ -421,7 +425,7 @@ collect through the normal API and worker with diagnosis disabled, export, reset
   and the next baseline starts ≥ 45 s after the previous window. The cleanup receipt
   digest is in the bundle (`reset_receipt_sha256`); an event last seen before cleanup
   marks the case contaminated and excludes it. Crash, init-retry and OOM trials are
-  collected within 3 s of a restart, because the kubelet keeps one dead instance and the
+  collected 1.5-4 s after a restarted instance starts, because the kubelet keeps one dead instance and the
   previous log is unreadable during back-off on this lab.
 - **Labels** come only from the injected fault and bundle coverage. If a required slot of
   the family is unusable (and not a `not_applicable` log slot), the label is an
@@ -434,15 +438,16 @@ collect through the normal API and worker with diagnosis disabled, export, reset
   inherit their trial's split.
 - The 12 E06 fixtures (`services/backend/tests/fixtures/e06/cases.json` with
   `oracle.json`) are T0 smoke and regression only, in their own `smoke` split.
-- **Splits.** Snapshots are immutable `datasets/<snapshot-id>/{bundles/, labels.json,
-  manifest.json}`. `sha256(trial_id) mod 10 < 7` goes to dev, the rest to test, fixed at
+- **Splits.** Snapshots are immutable `datasets/<snapshot-id>/{manifest.json,
+  bundles/<split>/, labels/<split>.json}` (v2 snapshots add the sealed `meta/test.json`). `sha256(trial_id) mod 10 < 7` goes to dev, the rest to test, fixed at
   generation; derived cases use their trial's id. The test split is sealed: only
-  `report --split test` at a milestone touches it. Targets: ≥ 80 cases, ≥ 8 per fault
+  `replay --split test --milestone` (or `audit --split test --milestone`) at a milestone reads it. Targets: ≥ 80 cases, ≥ 8 per fault
   kind, ≥ 15 negatives and noise cases.
 
 **`RawEvidenceBundle/v1`** (`scripts/engine_loop/bundle.py`) stores evidence from
 before selection, because `EvalBundle/v1` freezes a prepared context and cannot test
-new selection or encoding:
+new selection or encoding (abridged; the model also has scope Incident, Run and Workload ids
+and per-slot `evidence_id` and `content_status`):
 
 ```json
 {
@@ -455,6 +460,7 @@ new selection or encoding:
   "slots": [{"slot": "kubernetes.events", "coverage_status": "available",
              "time_relation": "within_requested_window", "payload_kind": "...",
              "payload_version": "...", "payload": {}, "sha256": "..."}],
+  "complete_catalog": true,
   "reset_receipt_sha256": "...",
   "manifest_sha256": "..."
 }
@@ -577,25 +583,28 @@ Look-alikes (expected `unknown` unless stated):
 Case ids are opaque (`c-` plus 12 hex characters from the trial seed), and so is
 `source.variant`; scenario names live only in meta and label files. Lab object names
 contain no scenario word (`unavailable`, `noise`, `fault`, `inject`, a fault kind).
-`engine-loop.py audit` scans every bundle for scenario tokens and rejects a snapshot
-with any hit.
+`engine-loop.py audit` scans the split's case ids, bundle sources and slot payloads for
+scenario and lab marker words and reports the cases with id or content hits; dataset
+acceptance requires zero.
 
 #### Splits
 
 - The unit of assignment and statistics is the trial. Derived cases inherit their
   trial's split, as today.
 - Assignment is stratified: within each scenario cell (scenario, mechanism, intensity),
-  units are ordered by `sha256(seed)`, and alternate units go to test and dev, the
+  units are ordered by the SHA-256 of the unit id (the seed, or the contrast group), and alternate units go to test and dev, the
   first to test. A unit is a trial, or a contrast pair when the trial has a
   `contrast_group`, so both members of a pair are always in the same split. This keeps
   rare cells in both splits and gives test at least 175 trials.
 - Every trial with a `holdout` (log profile `kv` or intensity `mid`) goes to test.
   Test has two strata, in-distribution and out-of-distribution, reported separately.
-- **Dev-check:** within dev, every fifth unit of each cell in the same order, at least
-  30 trials and a fixed 20% of dev, forms `dev-check`. Agents see only aggregate scores
-  of dev-check (`replay --split devcheck` writes no per-case output that an agent
-  reads), never per-case outputs. The remaining dev trials (`dev-work`) are the
-  iteration set.
+- **Dev-check:** a fixed 20% of dev trials (at least 30 when dev is large enough),
+  spread over the cells, forms `dev-check`: each dev unit gets the rank `(j + 0.5) / n`
+  of its position `j` among the `n` dev units of its cell, and units are taken in rank
+  order until the share is reached (`splits.assign`). Agents see only aggregate scores
+  of dev-check, never per-case outputs: `triage.json`, `compare` and `audit` omit
+  dev-check cases, and agents do not read the per-case files of a `devcheck` run. The
+  remaining dev trials (`dev-work`) are the iteration set.
 - **Host factor:** the plan interleaves both hosts so each host covers every scenario
   cell; `host` is recorded in the meta. Splits depend only on the seeds, never on the
   host. Results are reported per host as an environment-shift check.
@@ -661,7 +670,8 @@ mechanism.
 ### Attempt 2 (`lab-v4b`)
 
 The second and last attempt changed the scenario mix only; everything else stayed as
-pre-registered. Seed prefix `lab-v4b` gives a new test split.
+pre-registered. Seed prefix `lab-v4b` gives a new test split (`engine-lab-cases.py --plan v2
+--table v4b --prefix lab-v4b`).
 
 - **Readiness probe factor.** Seven of eight trials have no readiness probe, so a crash
   or OOM loop shows `BackOff` without `Unhealthy`. It applies to every cell that does not
@@ -840,26 +850,35 @@ Run through the backend environment:
 `uv run --project services/backend --frozen python scripts/engine-loop.py ...`.
 
 ```text
-engine-lab-cases.py --out lab-cases/<batch> --plan smoke|m0 --batch <letter>
+engine-lab-cases.py --out lab-cases/<batch> --plan smoke|m0|b --batch <letter> [--limit N]
                                     # lab trials -> RawEvidenceBundle + label + meta
 engine-lab-cases.py --out lab-cases/<batch> --plan v2|v2-smoke --host laptop|ec2
-                    [--prefix lab-v4] [--cells A,B]
+                    [--table v4|v4b] [--prefix lab-v4] [--cells A,B] [--seeds FILE]
                                     # dataset v2 trials of one host, opaque ids, split
-                                    # recorded at generation, observability check
+                                    # recorded at generation, observability check;
+                                    # --seeds re-collects the listed seeds
 engine-loop.py probe                # session-start endpoint probe
 engine-loop.py fixture-snapshot     # freeze the 12 E06 fixtures (split "smoke")
-engine-loop.py snapshot --id ID --description TEXT lab-cases/<batch>...
+engine-loop.py snapshot --id ID --description TEXT [--relabel] lab-cases/<batch>...
                                     # freeze bundles + labels + split
-engine-loop.py replay --dataset ID --split dev|devwork|devcheck --config B0|B1|B2|B4
-                      [--pilot] [--base RUN]
-                      [--no-repair] [--variant k=v] [--concurrency 3] [--run-id ID]
+engine-loop.py replay --dataset ID --split smoke|dev|test|devwork|devcheck
+                      --config B0|B1|B2|B3|B4 [--pilot] [--base RUN] [--cases A,B]
+                      [--no-repair] [--variant k=v] [--budget 65536] [--concurrency 3]
+                      [--run-id ID] [--milestone]
 engine-loop.py score   --run RUN    # scorecard.json, scores.json, triage.json
 engine-loop.py triage  --run RUN    # failure tags
 engine-loop.py compare --base RUN --head RUN [--target METRIC]
-                                    # paired diff, McNemar, acceptance rule
+                                    # paired diff, McNemar, acceptance rule (keep rule v2
+                                    # on dataset v2 runs)
 engine-loop.py ledger --entry FILE  # append one experiment line
-engine-loop.py audit --dataset ID [--split dev]
+engine-loop.py audit --dataset ID [--split smoke|dev|test] [--milestone]
                                     # shortcut baselines P0/T0, strata, leak scan -> audits/
+engine-loop.py derive --source DIR --out DIR --variant injection-logs|benign-logs
+                      --where-variant VARIANT
+                                    # derived log variants of collected cases
+engine-loop.py report --title TEXT --out FILE --run RUN... [--pair BASE:HEAD]
+                      [--robustness RUN] [--preamble FILE]
+                                    # Markdown report over scored runs
 ```
 
 The generator exports each Run through the HTTPS API. `replay --split test` requires
@@ -872,12 +891,15 @@ makes replays reproducible.
 
 ### Directory layout (outside Git)
 
+The root is `ENGINE_LOOP_STATE` (default below; `scripts/engine-loop.py`).
+
 ```text
 ~/.local/state/cloudops-copilot/engine-loop/
   worktree/            # branch for engine changes
   datasets/<snapshot>/ # immutable bundles + labels + manifest
   cache/               # model responses by request digest
-  runs/<run-id>/       # config, per-case outputs, scorecard.json, triage.json
+  runs/<run-id>/       # config.json, cases/, calls.jsonl, scores.json, scorecard.json, triage.json
+  probes/              # session-start endpoint probe results
   ledger.jsonl         # one line per experiment
   audits/              # dataset difficulty audits, one file per snapshot and split
   lab/                 # private lab dir (credentials, receipts), mode 0700

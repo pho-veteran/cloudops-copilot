@@ -89,11 +89,11 @@ npm --prefix apps/web test
 npm --prefix apps/web run build
 ```
 
-Run `uv run --project services/backend ruff check --config services/backend/pyproject.toml services/backend scripts` and the matching `ruff format --check` command for Python changes. Migrations have one Alembic history; use `uv run --project services/backend alembic -c services/backend/alembic.ini revision --autogenerate -m "describe the change"` with an explicitly configured local `DATABASE_URL`, then inspect the generated operations. Never put secrets in migration source.
+Run `uv run --project services/backend ruff check --config services/backend/pyproject.toml services/backend scripts services/krr` and the matching `ruff format --check` command for Python changes. Migrations have one Alembic history; use `uv run --project services/backend alembic -c services/backend/alembic.ini revision --autogenerate -m "describe the change"` with an explicitly configured local `DATABASE_URL`, then inspect the generated operations. Never put secrets in migration source.
 
 On Windows PowerShell, use `npm.cmd` if execution policy blocks `npm.ps1`; changing execution policy is unnecessary. Use a Bash-capable shell for `scripts/check-backend.sh`, or run its Compose commands directly.
 
-CI runs locked web tests/build, backend PostgreSQL integration tests, migration readiness/repeat-upgrade checks and deterministic contract checks. It does not deploy or contact a real cluster/model. A workflow file does not imply branch protection. Documentation-only changes need link/content review; do not add tests that restate prose.
+CI runs locked web tests/build, backend PostgreSQL integration tests, migration readiness/repeat-upgrade checks and deterministic contract checks. It does not deploy or contact a real cluster/model. A workflow file does not imply branch protection. Documentation-only changes need link/content review; do not add tests that restate prose. `python3 scripts/check-docs.py` (also run by the unit suite) checks that authored docs and `.env.example` match the repository: links and anchors, named paths, API routes, environment variables and version identifiers. When code changes a documented name, default or command, update `docs/system-design/` or `docs/operations.md` in the same PR.
 
 ## Review and completion
 

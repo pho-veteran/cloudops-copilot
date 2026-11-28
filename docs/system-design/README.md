@@ -113,11 +113,14 @@ flowchart LR
 Key properties:
 
 - **One Python codebase, several entrypoints.** `services/backend/src/cloudops/entrypoints`
-  contains `api.py`, `worker.py`, `observer.py`, `dispatch.py`, `dispatch_admin.py`,
-  `cli.py`, `recovery_restore.py`, `diagnosis_evaluate.py` and `diagnosis_recovery.py`.
+  contains the process entrypoints `api.py`, `worker.py`, `observer.py`,
+  `dispatch_admin.py`, `cli.py`, `recovery_restore.py`, `diagnosis_evaluate.py` and
+  `diagnosis_recovery.py`, plus `dispatch.py` (job kind to permit class) and
+  `metadata.py` (ORM model registration).
   Feature modules under `features/` own their schemas, services and persistence.
   `shared/` contains only config, database and job mechanics.
-- **PostgreSQL holds all application state, including durable jobs.** Jobs are claimed
+- **PostgreSQL holds the application state, including durable jobs.** The dispatch permit
+  and the executor journal are kept outside it. Jobs are claimed
   with leases, heartbeats and fencing tokens. Database transactions end before any
   network call. A stale worker cannot publish results.
 - **Credentials are separated.** Collection and observation use a read-only Kubernetes

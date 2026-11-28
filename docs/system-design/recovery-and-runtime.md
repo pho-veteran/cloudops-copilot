@@ -23,7 +23,7 @@ Code paths are relative to `services/backend/src/cloudops/` unless they start wi
 | KRR runner | `services/krr/runner.py` | Opt-in (integration overlay, lab profile `lab-krr`) | Kubernetes reader and Prometheus read configuration; KRR request key. Read-only root filesystem, `cap_drop: [ALL]`, 32 MiB tmpfs. |
 | `dispatch-admin` | `entrypoints/dispatch_admin.py` | Opt-in (profile `dispatch-admin`) | Writable permit volume. No database URL. |
 | `executor-init` | `features/recovery/authority.py` | Opt-in (profile `maintenance`) | Writable executor authority and identity volumes. |
-| `restore-admin` | `entrypoints/recovery_restore.py` | Opt-in (`compose.restore-admin.yaml`) | Database URL; read-only permit and executor authority mounts. |
+| `restore-admin` | `entrypoints/recovery_restore.py` | Opt-in (`compose.restore-admin.yaml`, profile `restore-admin`, release installations) | Database URL; read-only permit and executor authority mounts. |
 
 ### Component diagram
 
@@ -71,7 +71,7 @@ flowchart LR
 
 ### Trust boundaries
 
-1. **Reader versus writer.** API, worker, observer and KRR receive reader files only (`KUBE_READ_CONFIG`, `PROMETHEUS_READ_CONFIG`). The `Kubernetes` class in `features/workloads/kubernetes.py` sends `PATCH` only when a caller passes a patch, and only the gateway does that. In the lab, RBAC lets the writer `get`/`patch` only the named Deployment in `demo`; neither the reader nor the writer account can read Secrets.
+1. **Reader versus writer.** API, worker, observer and KRR receive reader files only (`KUBE_READ_CONFIG`, `PROMETHEUS_READ_CONFIG`). The `Kubernetes` class in `features/workloads/kubernetes.py` sends `PATCH` only when a caller passes a patch, and only the gateway does that. In the lab (`config/lab/workload.yaml`), RBAC lets the writer `patch` only the named `checkout` Deployment in `demo`; its other grants are reads (the reader role and cluster Node/Pod reads for capacity). Neither the reader nor the writer account can read Secrets.
 2. **Dispatch authority outside PostgreSQL.** Whether any job class may run is decided by `permit.json` on a host volume, never by a database row (`shared/dispatch_permit.py`).
 3. **Executor isolation.** The gateway keeps its own SQLite journal, admission lock and an identity pin stored outside the journal directory (`authority.identity_path`, `authority.read_identity`). Maintenance happens only over a Unix socket whose peer UID must be 0 (`Gateway.maintain`). No application container mounts that socket or a Docker socket.
 4. **Separate keys.** Only the worker mounts the gateway dispatch key and the KRR request key. The gateway compares the bearer value with `hmac.compare_digest` (`create_gateway_app`).
@@ -192,7 +192,7 @@ All builders run these checks inside the proposal transaction:
    - the node is `Ready` with no Memory/Disk/PID pressure;
    - existing non-terminal Pods on the node plus `additional_pods × template requests` fit `allocatable` CPU, memory and Pod count. `pod_requests` sums init containers conservatively and adds Pod overhead.
 
-   Legacy scale checks only the replica increase. For v2, `capacity.candidate_capacity` builds the candidate template and, for restore and memory, reserves `replicas + surge` Pods (surge from `maxSurge`, 0 for `Recreate`) while keeping all existing allocations, because old Pods may still be terminating.
+   Legacy scale and the initial scale proposal check only the replica increase. For v2 plans, `capacity.candidate_capacity` (run again at read, decision and gateway admission) builds the candidate template and reserves the full desired replica count for scale, or `replicas + surge` Pods for restore and memory (surge from `maxSurge`, 0 for `Recreate`) while keeping all existing allocations, because old Pods may still be terminating.
 6. `policy.safe_resources` bounds requests and limits by `max_cpu`/`max_memory`.
 
 Any failure returns `{"state": "manual_only", reason}` instead of an error, so the UI shows a typed reason and next step instead of a plan.
@@ -252,7 +252,7 @@ Gateway.dispatch(body):                       # under flock(admission.lock) and 
   prior = attempts[body.execution_id]
   if prior: return prior.result if prior.digest == SHA256(body) else 409 dispatch_conflict
   target = targets[uid]; require enabled, not recovery_mode, target.epoch == body.epoch
-                                             # else 409 target_quarantined
+                                             # else 409 target_quarantined (not journaled)
   require body.expires_at > now              # else plan_expired
   current = kube.deployment (UID check); kube.controllers
   v2:     validate_intent(body, workload, current, journal); candidate_capacity; patch = conditional_patch
@@ -507,7 +507,7 @@ sequenceDiagram
 | Invariant | Mechanism |
 | --- | --- |
 | A restored approval cannot replay. | `restore.retire` deletes every `LoginSession` and `PlanReview`, fails queued/held/running `recovery_execution_v1`, reconciliation and verification jobs, and invalidates proposed plans and the approved plans of retired executions. Independently, the restored `dispatch_request` carries an epoch that `enter_recovery` retired, so the gateway returns `target_quarantined` even after re-enablement. A reused execution id with different content gets `dispatch_conflict`. The permit generation change fences any restored attempt. |
-| Absence of evidence is not evidence of no write. | Each active restored execution becomes `outcome_unknown` with the lock held, unless its result was already acknowledged (then `manual_intervention` without lock). `dispatch_started_at` and `reconcile_deadline` are set to now, so the row cannot be dispatched as fresh work. |
+| Absence of evidence is not evidence of no write. | Each active restored execution becomes `outcome_unknown` with the lock held, unless its result was already acknowledged (then `manual_intervention` without lock). `dispatch_started_at` and `reconcile_deadline` are set to now when unset, so the row cannot be dispatched as fresh work. |
 | All targets are quarantined, including targets with no restored rows. | `enter_recovery` and `exit_recovery_mode` reject a target list that differs from the full allowlist; `closed_gateway_targets` refuses cleanup unless every configured target reports `enabled=false` and `recovery_mode=true`. |
 | Authority cannot be recreated silently. | A missing or replaced journal or pin makes `read_identity` fail: the gateway refuses to start or returns `503 authority_unavailable`. `executor-init` is a separate trusted step and grants no enablement. |
 | New writes need fresh human intent. | Cleanup neither enables the gateway nor supplies exclusion proof. After root enablement, a write still needs a new plan, a new session-bound review and a new approval. |
@@ -621,7 +621,7 @@ Connection checks and the passive health page are described in [interfaces.md](i
 
 ### Sessions, roles and CSRF
 
-- **Sessions.** Login (`access/service.login`) verifies an scrypt hash (n=16384, r=8, p=1) and spends the same work on unknown users through a dummy hash. It issues a random token in an `HttpOnly`, `SameSite=Lax` cookie, `Secure` when `COOKIE_SECURE=true` (the default), and stores only `SHA256(token)`. Lifetime is `SESSION_SECONDS` (1..28800, default 8 h). Role changes and re-provisioning delete the user's sessions; restore deletes all sessions.
+- **Sessions.** Login (`access/service.login`) verifies an scrypt hash (n=16384, r=8, p=1) and spends the same work on unknown users through a dummy hash. It issues a random token in an `HttpOnly`, `SameSite=Lax` cookie, `Secure` when `COOKIE_SECURE=true` (the code default; the base `compose.yaml` sets `false`, which `shared/config.py` accepts only for an HTTP `localhost`/`127.0.0.1` origin), and stores only `SHA256(token)`. Lifetime is `SESSION_SECONDS` (1..28800, default 8 h). Role changes and re-provisioning delete the user's sessions; restore deletes all sessions.
 - **Roles.** `viewer` reads and exports; `operator` also mutates. `access/dependencies.operator` checks the role before CSRF, and long operations re-check with `lock_principal(..., operator=True)` inside the transaction. Operator mutations reject a valid Viewer request before any domain or job change.
 - **CSRF and Origin.** Every mutation needs exactly one `Origin` header equal to `WEB_ORIGIN` and exactly one `X-CSRF-Token` equal to the session's token (`check_csrf`, constant-time compare). Plan review receipts are also bound to the CSRF token hash and expire within 60 s.
 
@@ -684,7 +684,8 @@ docker compose exec -T executor python -m cloudops.features.recovery.maintenance
   --target "<UID>" --reason "<why>" --evidence "<reference>"
 
 # After pg_restore and migrate, with the app stopped, permit closed and all targets quarantined
-docker compose -f compose.yaml -f compose.restore-admin.yaml run --rm --no-deps restore-admin
+# (release installation: add -f compose.integration.yaml -f compose.release-lab.yaml -f compose.restore-admin.yaml)
+docker compose <release Compose files> run --rm --no-deps restore-admin
 ```
 
 The executor starts in recovery mode with every target disabled, including after a container restart, so each restart needs a new `enable_target` and `exit_recovery_mode`. `exit_recovery_mode` needs every configured target, so with several targets run `enable_target` for each first. Refreshing lab credentials is done with writes quarantined, followed by a workload sync and an executor restart. Restore drills use a separate disposable project and a database whose name ends in `_test`.

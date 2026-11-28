@@ -96,11 +96,11 @@ stateDiagram-v2
 - Non-terminal states are `queued`, `collecting`, `analyzing` and `waiting_for_quota`. Terminal states are `insufficient_evidence`, `completed`, `failed` and `cancelled`.
 - Late collection callbacks never change a cancelled Run (`CollectionHandler.started/failed/publish` return early).
 - A `collecting` Run, or one with a provider call `in_flight`, cannot be cancelled and returns `409 run_not_cancellable`.
-- The `terminal()` helper in `features/diagnosis/lifecycle.py` maps any failed operational Analysis, including an expired quota hold swept by `expire_waits()` in `worker.py`, to Run `failed` / `analysis_failed`.
+- The `terminal()` helper in `features/diagnosis/lifecycle.py` maps any failed operational Analysis, including an expired quota hold swept by `expire_waits()` in `features/diagnosis/worker.py`, to Run `failed` / `analysis_failed`.
 
 ### Analysis
 
-Source: `features/diagnosis/lifecycle.py` (`ACTIVE`, `terminal`, `cancel_unsent`), `worker.py` (`_wait`), `service.py` (resume). **Opt-in.**
+Source: `features/diagnosis/lifecycle.py` (`ACTIVE`, `terminal`, `cancel_unsent`), `features/diagnosis/worker.py` (`_wait`), `features/diagnosis/service.py` (resume). **Opt-in.**
 
 ```mermaid
 stateDiagram-v2
@@ -320,7 +320,7 @@ sequenceDiagram
     U->>API: GET /evidence/{id}/citation?locator_kind&locator_key
 ```
 
-A same-name replacement Deployment returns `status=not_comparable`, and unrelated workloads return 422 (`features/investigations/comparison_api.py`). Comparison never starts collection or creates pins.
+A same-name replacement Deployment returns `status=not_comparable`, and unrelated workloads return `422 unrelated_workloads` (`features/investigations/comparison_service.py`). Comparison never starts collection or creates pins.
 
 ### (f) Handoff, resolve and reopen with frozen snapshots (**Default**)
 
@@ -381,9 +381,9 @@ CloudOps Copilot stores application state in one PostgreSQL 17 database (`compos
 | First revision | `0001_runtime` | `0001_runtime.py` |
 | Head revision | `0020_operations_quota_wait_index` (down revision `0019_connection_checks`) | `0020_operations_quota_wait_index.py` |
 | Table count | 44 application tables, each created by a migration and mapped by an ORM model | migrations, `__tablename__` in models |
-| Startup guard | API, worker and observer call `require_schema()` and refuse to run against an unmigrated schema | `shared/database.py`, `entrypoints/*.py` |
+| Startup guard | API, worker, observer and the maintenance and restore CLIs call `require_schema()` and refuse to run against an unmigrated schema | `shared/database.py`, `entrypoints/*.py` |
 | Database triggers | None. Immutability is enforced by unique constraints, check constraints and service code | `migrations/versions/*.py` |
-| Downgrade policy | Several feature migrations refuse to downgrade when the downgrade would discard retained evidence, for example 0008, 0009, 0012, 0015, 0016 and 0019 | `migrations/versions/*.py` |
+| Downgrade policy | Migrations 0006 to 0017 and 0019 refuse to downgrade when rows exist that the downgrade would discard | `migrations/versions/*.py` |
 
 Conventions: primary keys are UUIDs (`uuid4`) unless noted, timestamps are `timestamptz`, and structured documents are `JSONB`.
 
@@ -468,7 +468,7 @@ Conventions: primary keys are UUIDs (`uuid4`) unless noted, timestamps are `time
 | `action_plans` | `incident_id`, `workload_id`, `version`, `template`, `origin`, `source_analysis_id`, `forward_execution_id`, `content`, `digest`, `target_epoch`, `state`, `rationale`, `expires_at`, `decided_by` | Immutable `content` and `digest`. Only `state` and decision fields change. |
 | `plan_reviews` | `plan_id`, `token_hash` (unique), `session_binding`, `expires_at`, `consumed` | Session-bound review receipt (binding is the hash of the session CSRF token). |
 | `recovery_executions` | `plan_id` (unique), `workload_id`, `state`, `holds_lock`, `maintenance_released`, `result`, `dispatch_request`, `dispatch_started_at`, `reconcile_deadline`, `reconcile_attempts` | Partial unique index `one_recovery_per_target` on `workload_id WHERE holds_lock`. |
-| `recovery_verifications` | `execution_id` (PK), `profile`, `profile_digest`, `baseline`, `acknowledged_at`, `deadline`, `next_slot` (0..11), `samples`, `result`, `finalized_at` | Check `deadline > acknowledged_at`. |
+| `recovery_verifications` | `execution_id` (PK), `profile`, `profile_digest`, `baseline`, `acknowledged_at`, `deadline`, `next_slot` (0..11), `samples`, `result`, `finalized_at` | Check `verification_window`: `deadline` is null or after `acknowledged_at`. |
 | `recovery_rollback_windows` | `forward_execution_id` (PK), `eligible_from`, `deadline`, `policy_digest`, `inverse_execution_id` (unique) | Check `deadline > eligible_from`. |
 
 ### Recommendations (E08) and connections (E09)
@@ -496,6 +496,7 @@ erDiagram
     evidence ||--o{ evidence_pins : "retained by"
     alert_episodes |o--o| incidents : "accepted binds"
     alert_episodes |o--o| investigation_runs : "accepted binds"
+    workloads |o--o{ alert_episodes : "accepted binds"
 ```
 
 ### Workload scope, baselines and observations
@@ -523,6 +524,7 @@ erDiagram
     investigation_runs ||--o{ knowledge_selections : "guidance"
     knowledge_generations ||--o{ knowledge_selections : "searched"
     knowledge_selections ||--o{ knowledge_selection_chunks : "cites"
+    knowledge_generation_chunks ||--o{ knowledge_selection_chunks : "selected"
     knowledge_document_versions ||--o{ knowledge_chunks : "split into"
     knowledge_generations ||--o{ knowledge_generation_documents : "members"
     knowledge_generations ||--o{ knowledge_generation_chunks : "members"
@@ -557,9 +559,9 @@ Source: `shared/jobs.py`, `entrypoints/worker.py`, `entrypoints/dispatch.py`, `s
 | `recommendation_report_v1` | `recommendation_reports.id` | `recommendation` |
 | `recovery_execution_v1` | `recovery_executions.id` | `recovery_execution` |
 | `recovery_reconciliation_v1` | `recovery_executions.id` (`max_attempts=6`) | `collection` |
-| `recovery_verification_v1` | `recovery_executions.id` | `collection` |
+| `recovery_verification_v1` | `recovery_executions.id` (`max_attempts` 9 for a 180 s window, 13 for 300 s) | `collection` |
 
-- **Claim.** `claim_next()` selects the oldest eligible job (`ORDER BY created_at, id ... FOR UPDATE SKIP LOCKED`) whose state is `queued`, or `running` with an expired lease, and whose `due_at` has passed. It then asks the feature handler `eligible()`. A job the feature retires becomes `cancelled` without an attempt.
+- **Claim.** `claim_next()` selects the oldest eligible job (`ORDER BY created_at, id ... FOR UPDATE SKIP LOCKED`) whose state is `queued`, or `running` with an expired lease, and whose `due_at` is unset or has passed. It then asks the feature handler `eligible()`. A job the feature retires becomes `cancelled` without an attempt.
 - **Lease.** Each claim issues a new `lease_token`, sets `lease_until = now + 30 s` and inserts a `job_attempts` row that records the permit authority and generation. A heartbeat thread renews the lease every 5 seconds.
 - **Fencing.** Checkpoints, finish and call-start admission require the current lease token, an unexpired lease and the same permit generation. An older token cannot publish.
 - **States.** Job states are `queued`, `running`, `held` (waiting for an explicit Operator resume, with no `due_at`), `completed`, `failed` and `cancelled`.
@@ -588,7 +590,7 @@ Source: `shared/jobs.py`, `entrypoints/worker.py`, `entrypoints/dispatch.py`, `s
 |---|---|---|---|---|
 | Dispatch permit | `JOB_DISPATCH_ROOT` (`job_dispatch` volume at `/run/cloudops-job-permit`) | `permit.json` (`DispatchPermit/v1`: authority ID, generation, mode, allowed classes, validity), `permit.lock`, append-only `audit.jsonl` | `dispatch_admin` only. API and worker mount it read-only. | `shared/dispatch_permit.py` |
 | Executor journal | `EXECUTOR_ROOT/authority.sqlite` (`executor_authority` volume) | SQLite tables `control`, `targets` (uid, epoch, enabled, proof), `attempts`, `audit`, `exclusions`, `inverse_links` | Executor gateway process. **Opt-in** (`compose.integration.yaml`). | `features/recovery/gateway.py` |
-| Executor identity pin | `EXECUTOR_AUTHORITY_PIN` (`executor_identity` volume), required to be outside the journal directory | Device and inode identity of the journal | `executor-init` (`recovery.authority`) | `features/recovery/authority.py` |
+| Executor identity pin | `EXECUTOR_AUTHORITY_PIN` (`executor_identity` volume), required to be outside the journal directory | `ExecutorAuthority/v1`: deployment ID plus the device and inode identity of the journal and its `admission.lock` | `executor-init` (`recovery.authority`) | `features/recovery/authority.py` |
 | Gateway maintenance socket | `EXECUTOR_ROOT/maintenance.sock` | Unix socket authenticated by peer credentials (`SO_PEERCRED`). Not a store, but part of the authority boundary. | Gateway | `gateway.py` |
 | Runbook sources | `runbooks/*.md`, `runbooks/catalog.json` in the repository | Reviewed corpus. It is read only by the trusted `knowledge-index` CLI. The searchable index itself is in PostgreSQL (`tsvector` columns). | Source control | [knowledge.md](knowledge.md) |
 | Trusted configuration | Files named by `WORKLOADS_FILE`, `KUBE_READ_CONFIG`, `PROMETHEUS_READ_CONFIG`, `DIAGNOSIS_*_FILE`, `RECOVERY_*_FILE`, `ALERT_INTAKE_CONFIG` | Scope, read credentials, model and egress policy, recovery policy, intake token digest | Deployment operator | [interfaces.md](interfaces.md#external-integrations) |
