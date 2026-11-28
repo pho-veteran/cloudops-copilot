@@ -1,12 +1,12 @@
 # Interfaces: processes, API, integrations and frontend
 
-This document lists the runtime processes, the REST API surface, the external systems the backend talks to, and the structure of the web client. Domain concepts are defined in [domain-and-workflows.md](domain-and-workflows.md) and tables in [data-model.md](data-model.md). The executor and runtime internals are in [core-recovery-and-runtime.md](core-recovery-and-runtime.md), and the model path is in [core-diagnosis.md](core-diagnosis.md).
+This document lists the runtime processes, the REST API surface, the external systems the backend talks to, the explicit connection checks, and the structure of the web client. Domain concepts, state machines and tables are in [domain-and-data.md](domain-and-data.md). The executor and runtime internals are in [recovery-and-runtime.md](recovery-and-runtime.md), and the model path is in [diagnosis-engine.md](diagnosis-engine.md).
 
-Availability labels (**Default**, **Opt-in**, **Fixture**, **Simulation**) have the meaning defined in [domain-and-workflows.md](domain-and-workflows.md#availability-labels). Backend paths are relative to `services/backend/src/cloudops/`.
+Availability labels (**Default**, **Opt-in**, **Fixture-only**, **Simulation-only**) have the meaning defined in [domain-and-data.md](domain-and-data.md#availability-labels). Backend paths are relative to `services/backend/src/cloudops/`.
 
 ## Processes and entrypoints
 
-All backend processes are built from one Python codebase and one image (`services/backend/Dockerfile`). Tracker decision D1 calls for a React/Vite SPA, FastAPI, PostgreSQL and API, worker and executor entrypoints from one codebase.
+All backend processes are built from one Python codebase and one image (`services/backend/Dockerfile`), following design decision D1 ([README.md](README.md#4-design-decisions)): a React/Vite SPA, FastAPI, PostgreSQL and API, worker and executor entrypoints from one codebase.
 
 | Process | Command | Owns | Credentials it may hold | Availability |
 |---|---|---|---|---|
@@ -24,7 +24,7 @@ All backend processes are built from one Python codebase and one image (`service
 | `web` | Vite dev server on port 5173, proxying `/api` to `API_PROXY_TARGET` | Serves the SPA | None | **Default** |
 | KRR runner | `services/krr/runner.py` on port 8082, `POST /report` | One authenticated, finite, read-only KRR invocation | Kubernetes reader, Prometheus read config, runner key | **Opt-in** (`compose.integration.yaml`) |
 
-Sources: `compose.yaml`, `compose.integration.yaml`, `entrypoints/*.py`, `features/recovery/gateway.py`, `features/recovery/maintenance.py`, `services/krr/runner.py`, `apps/web/vite.config.ts`.
+Sources: `compose.yaml`, `compose.integration.yaml`, `entrypoints/*.py`, `features/recovery/gateway.py`, `features/recovery/maintenance.py`, `services/krr/runner.py`, `apps/web/vite.config.ts`. How to run them is in the [operations guide](../operations.md).
 
 ```mermaid
 flowchart LR
@@ -50,19 +50,19 @@ flowchart LR
 
 ## REST API conventions
 
-Sources: `features/access/dependencies.py`, `features/access/api.py`, `shared/errors.py`, `entrypoints/api.py`, `docs/guides/foundation.md`.
+Sources: `features/access/dependencies.py`, `features/access/api.py`, `shared/errors.py`, `entrypoints/api.py`.
 
 | Concern | Rule |
 |---|---|
 | Session | `POST /api/login` sets the HttpOnly, `SameSite=Lax` cookie `cloudops_session`, with `max_age=SESSION_SECONDS` (default 28,800). `Secure` follows `COOKIE_SECURE`. The server stores only the SHA-256 of the token. |
 | CSRF | Each session has its own CSRF token, returned in `SessionView.csrf_token`. Every non-GET request except login and the intake webhook must send exactly one `X-CSRF-Token` header equal to it, compared in constant time. |
 | Origin | Mutations and login require the `Origin` header to equal `WEB_ORIGIN` exactly (`403 origin_denied`). |
-| Roles | `current_session`: any signed-in role. `operator`: Operator role plus Origin and CSRF (`403 permission_denied` for Viewer). `mutation_session`: any role plus Origin and CSRF (used by logout). |
+| Roles | `current_session`: any signed-in role. `operator`: Operator role plus Origin and CSRF (`403 permission_denied` for Viewer). `mutation_session`: any role plus Origin and CSRF (used by logout). The full matrix is in [domain-and-data.md](domain-and-data.md#roles-and-permission-matrix). |
 | Idempotency-Key | A UUID header. It is required on `create_incident`, `create_run`, `resume_analysis` and `create_model_check`, and optional on `create_connection_check` (`contracts/openapi.json`). It is bound to the actor, operation and canonical request. A replay returns the original result, and a changed request returns `409 idempotency_conflict`. The client never retries a mutation automatically. |
 | Error envelope | `{"error": {"code": "...", "message": "..."}}` (`ErrorEnvelope`). Status codes: 401 session, 403 role, Origin or CSRF, 404 missing or mismatched scope, 409 conflict, 410 expired evidence, 413 or 415 intake body, 422 validation, 503 database unavailable or intake retry. |
-| Pagination | Offset style for incidents, Runs, workloads, scope and diagnosis checks: `limit` 1..100 (default 25), `offset` 0..100000, response `next_offset` (`docs/guides/foundation.md`). Plan and execution lists accept only `offset`. Keyset style (`cursor`, `next_cursor`) for activity, alert receipts, baselines, observations, recommendation reports, Knowledge documents, comparisons and citation targets. |
+| Pagination | Offset style for incidents, Runs, workloads, scope and diagnosis checks: `limit` 1..100 (default 25), `offset` 0..100000, response `next_offset`. Plan and execution lists accept only `offset`. Keyset style (`cursor`, `next_cursor`) for activity, alert receipts, baselines, observations, recommendation reports, Knowledge documents, comparisons and citation targets. |
 | Caching | A middleware sets `Cache-Control: no-store` on every response. |
-| Contracts | `contracts/openapi.json` and `apps/web/src/lib/api/generated/schema.d.ts` are generated by `scripts/contracts.py --write`. They are not edited by hand (`AGENTS.md`). |
+| Contracts | `contracts/openapi.json` and `apps/web/src/lib/api/generated/schema.d.ts` are generated by `scripts/contracts.py --write` in the backend Python environment. They are not edited by hand. `scripts/test-contract-drift.py` checks that they match the source. |
 
 ## REST API surface
 
@@ -152,11 +152,11 @@ There are 66 operations in `contracts/openapi.json`. Role values: **Public**, **
 |---|---|---|---|
 | GET, POST | `/api/recommendation-reports` | Session / Operator | Report history, or generate a report (6..24 hours) |
 | GET | `/api/recommendation-reports/{id}`, `/export` | Session | Exact report, and immutable export bytes (`409 report_not_final` before terminal) |
-| GET, POST | `/api/connection-checks` | Session / Operator | Check receipts, or run one bounded source check |
+| GET, POST | `/api/connection-checks` | Session / Operator | Check receipts, or run one bounded source check ([connection checks](#connection-checks)) |
 | GET | `/api/connection-checks/status` | Session | Assessment for Kubernetes, Prometheus, database and worker |
 | GET | `/api/connections/operations` | Session | Job counts and dispatch status per kind, blocked and quota-waiting Runs, verification slots (one read-only snapshot) |
 
-FastAPI also serves `/openapi.json`, `/docs` and `/redoc` publicly. These are inventoried separately by `services/backend/tests/permission_inventory.py` (`docs/guides/foundation.md`).
+FastAPI also serves `/openapi.json`, `/docs` and `/redoc` publicly. These are inventoried separately by `services/backend/tests/permission_inventory.py`.
 
 ## External integrations
 
@@ -164,13 +164,49 @@ FastAPI also serves `/openapi.json`, `/docs` and `/redoc` publicly. These are in
 |---|---|---|---|---|
 | Kubernetes API, reader | API (alert identity, baseline candidate, plan preflight, connection check), worker (collection, reconciliation and verification reads), observer, KRR runner | `KUBE_READ_CONFIG`: JSON with one HTTPS `server`, `ca_data` and reader `token`. `WORKLOADS_FILE` for scope. ConfigMap metadata only when `KUBE_CONFIGMAP_ENABLED=1`. | Read-only service account. Never mounted into the gateway as a writer. | **Opt-in** (`COLLECTION_SOURCE_MODE=live_kubernetes`). Default is the fixture. |
 | Kubernetes API, writer | Executor gateway only | `EXECUTOR_KUBE_CONFIG`, `EXECUTOR_ALLOWLIST` | Only the gateway holds it. The worker holds only the dispatch key (`compose.integration.yaml`). | **Opt-in** |
-| Prometheus | Worker (six fixed metric slots, verification queries), connection checks, KRR runner | `PROMETHEUS_READ_CONFIG`. HTTPS validation, no proxy or redirect, 4-second request bound, 2 MiB response cap, 25-series cap (`docs/features/recovery/verification.md`). | Read credential only | **Opt-in** (`COLLECTION_SOURCE_MODE` includes `prometheus`) |
+| Prometheus | Worker (six fixed metric slots, verification queries), connection checks, KRR runner | `PROMETHEUS_READ_CONFIG`. HTTPS validation, no proxy or redirect, 4-second request bound, 2 MiB response cap, 25-series cap. | Read credential only | **Opt-in** (`COLLECTION_SOURCE_MODE` includes `prometheus`) |
 | Alertmanager webhook | Inbound to API | `ALERT_INTAKE_CONFIG`: `source_id`, `cluster`, `token_sha256`. Only the digest is stored. | Machine Bearer token. Sessions never grant intake. | **Opt-in**. Without config, the route returns `503 intake_unavailable`. |
-| OpenAI-compatible endpoint | Worker only | `DIAGNOSIS_PROFILE_FILE`, `DIAGNOSIS_EGRESS_FILE`, optional `DIAGNOSIS_QUALIFICATION_FILE` (`compose.diagnosis.yaml`). The worker appends `/chat/completions`. | API key in a worker-only env file. Never in API responses or frontend code. | **Opt-in**. Default makes no HTTP calls. |
+| OpenAI-compatible endpoint | Worker only | `DIAGNOSIS_PROFILE_FILE`, `DIAGNOSIS_EGRESS_FILE`, optional `DIAGNOSIS_QUALIFICATION_FILE`, `DIAGNOSIS_CONTEXT_PROFILE` (`e06` default or `engine`) (`compose.diagnosis.yaml`). The worker appends `/chat/completions`. | API key in a worker-only env file. Never in API responses or frontend code. | **Opt-in**. Default makes no HTTP calls. |
 | KRR runner | Worker (`recommendation_report_v1`) | `KRR_RUNNER_URL`, `KRR_RUNNER_KEY`, `KRR_RUNNER_IMAGE_DIGEST`, `RECOMMENDATION_SOURCE_POLICY` | Runner key file. Runner container is read-only with all capabilities dropped. | **Opt-in**. Without a runner, reports end `unavailable`. |
 | Executor gateway | Worker (dispatch, receipts), API (`GET /targets/{uid}` for authority) | `EXECUTOR_URL`, `EXECUTOR_DISPATCH_KEY` | HMAC-compared Bearer key on dispatch and operation reads | **Opt-in** |
 
-Every outbound call runs outside a database transaction and after call-start admission against the dispatch permit (`docs/features/investigations/job-dispatch.md`). Exactly-once external effects are not promised (`README.md`).
+Every outbound call runs outside a database transaction and after call-start admission against the dispatch permit ([intake-and-evidence.md](intake-and-evidence.md), [recovery-and-runtime.md](recovery-and-runtime.md)). Exactly-once external effects are not promised.
+
+## Connection checks
+
+On the Connections page, Operators can run an explicit check of one of four components: Kubernetes, Prometheus, the application database and the worker. Viewers see the same saved results. Opening or refreshing the panel reads only saved results and the current deployment configuration; it starts no check. Source: `features/connections/*`, table `connection_checks` ([domain-and-data.md](domain-and-data.md#recommendations-e08-and-connections-e09)).
+
+| API | Behaviour |
+| --- | --- |
+| `POST /api/connection-checks` | Accepts only `component`. Requires an Operator session, the configured Origin and a CSRF token. An optional UUID `Idempotency-Key` identifies the Operator's intent and returns the existing attempt on retry. |
+| `GET /api/connection-checks` | Returns up to 50 receipts, newest first. Receipts whose binding differs from the current workload and configuration stay visible as historical. |
+| `GET /api/connection-checks/status` | Returns a bounded assessment for the four components from one read-only database snapshot. Assessment time, observation time, and attempt and outcome times are separate fields. |
+
+### Admission
+
+- Admission is serialized briefly in PostgreSQL. Each component allows one in-flight attempt and a 60-second cooldown from admission, including for callers without an idempotency key.
+- The attempt commits before the provider read. Settlement checks the captured workload UID and configuration again.
+- An interrupted attempt expires at its deadline. A retry with the same key cannot issue another read.
+- The browser keeps the current attempt's retry key across navigation and delayed replies.
+
+### Provider reads
+
+- Each provider check has an eight-second wall deadline and makes at most one request. The deadline includes provider configuration validation and TLS setup.
+- Provider configuration is prepared before the admission lock is taken. If preparation exhausts the budget, the API records a timeout without sending a request.
+- **Kubernetes** reads one exact `apps/v1` Deployment through the same bounded transport as workload scope.
+- **Prometheus** uses the configured HTTPS read client, accepts read configuration files up to 512 KiB, and evaluates the `memory_working_set` slot over the latest four configured steps. The response must bind the selected workload's namespace and UID.
+- Query success, coverage and raw sample freshness are independent fields. Range points carry evaluation timestamps, so raw freshness stays `unknown`.
+- A successful explicit source check ages out after five minutes. The worker component uses the existing worker heartbeat threshold.
+
+### Failure and migration behaviour
+
+- If the API restarts with Prometheus selected and a missing or invalid read configuration, saved receipts stay readable and Connections shows `config_missing` or `config_invalid`. The worker requires a valid configuration before it starts collection.
+- Migration `0019_connection_checks` preserves earlier IDs, timestamps and receipt text. Existing unbound receipts stay historical. Downgrade refuses to discard newly recorded attempt evidence.
+
+### Verification
+
+- The [local acceptance receipt](../evidence/connections105/acceptance.json) records the owned K3s and Prometheus lab results, stopped scrapes, restart continuity and browser behaviour. K3s used a ServiceAccount with `get` on one named Deployment. Caddy permitted the Prometheus range endpoint with a scoped bearer credential and its own trusted CA. The test series came from Prometheus self-scrapes labelled with the lab Deployment UID.
+- `services/backend/tests/test_connection_checks.py` covers authorization, idempotency, cooldown, overlapping requests, migration and provider faults (deadline during TLS setup, API restart with broken Prometheus configuration) against PostgreSQL and a controlled provider. Run it against a dedicated `_test` database as described in the [operations guide](../operations.md).
 
 ## Frontend structure
 
@@ -178,14 +214,14 @@ Source: `apps/web/src`. Stack: React 19, TypeScript, Vite, Tailwind, shadcn/ui (
 
 ### Entry and simulation boundary
 
-`main.tsx` reads `?simulation=1`. When it is set, the app lazily loads `App.tsx`, the **Simulation**, under a banner reading "Fixture simulation · No backend or live operations". Otherwise it renders `app/FoundationApp.tsx`, the persisted application and the default.
+`main.tsx` reads `?simulation=1`. When it is set, the app lazily loads `App.tsx`, the **Simulation-only** mode, under a banner reading "Fixture simulation · No backend or live operations". Otherwise it renders `app/FoundationApp.tsx`, the persisted application and the default.
 
 | Mode | Modules | Data source |
 |---|---|---|
 | Persisted (default) | `app/FoundationApp.tsx`, `app/routes.ts`, `features/<feature>/*`, `lib/api/*` | REST API via the generated client |
 | Simulation | `App.tsx`, `demo/model.ts` ("Deterministic, local-only product simulation. No network, timers or credentials."), `features/IncidentWorkspace.tsx`, `features/SupportPages.tsx` | localStorage key `cloudops-experience-v1` |
 
-The simulation's state enums differ from the backend. For example, its `PlanStatus` includes `awaiting_approval`, `stale` and `expired` (`demo/model.ts`). Its RCA and actions are fixtures and are never promoted into API results (`AGENTS.md`).
+The simulation's state enums differ from the backend. For example, its `PlanStatus` includes `awaiting_approval`, `stale` and `expired` (`demo/model.ts`). Its RCA and actions are fixtures and are never promoted into API results.
 
 ### App shell and routes
 

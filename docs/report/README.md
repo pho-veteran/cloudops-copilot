@@ -10,17 +10,16 @@ Each number links to its source.
 
 | Page | Contents |
 | --- | --- |
-| [Results](results.md) | Offline evaluation of the diagnosis engine, live recovery campaigns R3-R5, safety, timing and cost |
+| [Results](results.md) | Every run and its result: engine loops v1 and v2, live campaigns R3-R5, safety, acceptance by EPIC, cost, each with its source |
 | [Limitations and disclosures](limitations.md) | What the results do not show, deviations from the original protocol, and open work |
-| [Evidence index](evidence-index.md) | Each claim mapped to the file that supports it |
-| [System design](../system-design/README.md) | Architecture, domain, data model, interfaces, diagnosis and recovery design |
-| [Engine improvement loop](../engine-loop/README.md) | Algorithm, datasets, protocol and milestone reports |
+| [System design](../system-design/README.md) | Architecture, domain and data, interfaces, intake and evidence, knowledge, the diagnosis engine, recovery and runtime |
+| [Evaluation method](../system-design/evaluation.md) | Rules comparator and rubric, datasets, loop protocol, pre-registered declarations |
 
 ## Results at a glance
 
 **Diagnosis engine, offline.** Measured on the sealed `lab-v4b` test split: 186 trials,
 scored once at the final engine commit
-([report](../engine-loop/reports/v2-lab-v4.md)).
+([report](../evidence/engine-loop/v2-lab-v4.md)).
 
 | Method | Family accuracy |
 | --- | --- |
@@ -58,11 +57,11 @@ establish.
    missing logs.
 2. **Improve the engine offline.** Each change was measured against pre-registered
    acceptance rules on lab bundles, with a sealed test split
-   ([loop](../engine-loop/README.md)).
+   ([loop](../system-design/evaluation.md)).
 3. **Make the dataset hard enough to rank engines.** The first dataset, `lab-v3`, was
    saturated: a signature rule over three bundle features also scored 85/85 on dev. Dataset v2 added
    look-alikes, red herrings, intensity ladders, opaque ids and a shortcut audit
-   ([design](../engine-loop/dataset-v2.md)).
+   ([design](../system-design/evaluation.md#dataset-v2-design)).
 4. **Confirm in production-path live campaigns.** Every planned slot counts in the
    denominator: blocked and failed slots included. A measured slot is never rerun.
 

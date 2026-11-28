@@ -1,6 +1,6 @@
 # R5 S6 live campaign results
 
-R5 meets the M5 target of the [R5 declaration](../../../engine-loop/README.md#r5-declaration).
+R5 meets the M5 target of the [R5 declaration](../../../system-design/evaluation.md#r5-declaration).
 The Investigator named the right cause category in 15 of 15 planned recovery slots,
 against the 12/15 target, with zero wrong-scope and zero uncontrolled writes. All 15
 slots completed approve, apply and verify. AC4 scored 4/4 observations and 5/5
@@ -71,7 +71,7 @@ as blocked by the enablement rule.
 | Approver | `r5-agent-operator`, an Operator account created through the normal account CLI on the R5 lab |
 
 Approvals were made by an automated agent under owner delegation and the unchanged
-[delegated approval policy](../../../engine-loop/README.md#delegated-approval-policy),
+[delegated approval policy](../../../system-design/evaluation.md#delegated-approval-policy),
 not by a human operator. Each decision and its evaluated conditions are in
 [approval-decisions.json](approval-decisions.json). Whether this satisfies the "fresh
 explicit approval" of #125 is an open owner judgment.

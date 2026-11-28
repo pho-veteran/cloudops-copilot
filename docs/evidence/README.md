@@ -5,13 +5,14 @@ Receipts, screenshots and campaign results captured when each slice was accepted
 never edited or regenerated. Where two receipts disagree, the newer receipt names the
 older one and explains the difference. A receipt is never rewritten to match.
 
-Paths inside older receipts may name documentation pages at their earlier locations
-(`docs/<name>.md`). Those pages now live under `docs/features/`, `docs/guides/` and
-`docs/acceptance/`; see the [documentation index](../README.md). The frozen copies under
+Paths inside older receipts may name documentation pages that were later merged into
+`docs/system-design/`, `docs/operations.md` and `docs/report/`; see the
+[documentation index](../README.md). The frozen copies under
 `e10-s4/source/` keep their original links on purpose.
 
-The [capstone evidence index](../report/evidence-index.md) maps each reported claim to
-its receipt.
+The [results](../report/results.md) page maps each reported claim to its receipt. The
+engine-loop milestone reports are in [engine-loop/](engine-loop/), and screenshots
+referenced by the design pages are in [images/](images/).
 
 ## By EPIC
 

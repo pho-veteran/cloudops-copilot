@@ -547,11 +547,8 @@ def test_metadata_change_requires_new_version(checker, tmp_path):
 @pytest.fixture
 def release_corpus(tmp_path):
     for name in (
-        "features/investigations/kubernetes-evidence.md",
-        "features/investigations/prometheus-metrics.md",
-        "features/workloads/baselines.md",
-        "features/investigations/job-dispatch.md",
-        "guides/foundation.md",
+        "system-design/intake-and-evidence.md",
+        "operations.md",
     ):
         target = tmp_path / "docs" / name
         target.parent.mkdir(parents=True, exist_ok=True)
