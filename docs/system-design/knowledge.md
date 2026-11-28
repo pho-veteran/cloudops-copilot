@@ -37,7 +37,7 @@ The release check requires exactly five diagnosis guides and three recovery-temp
 
 Seven guides record review against source revision `6c8eea37` on 2026-11-11; `scale-deployment` v2 records `d395c541` on 2026-11-12. Provenance records a source review, not independent human approval or runtime recovery. The content review is in [knowledge58/content-review.md](../evidence/knowledge58/content-review.md); where one person reviewed, that limitation is recorded instead of an invented reviewer.
 
-Pending and ImagePull have no recovery template. Restore guidance describes baseline context and `restore_not_implemented`, not an executable restore. Memory-profile guidance documents an unimplemented API. Scaling guidance documents the bounded foundation `scale_deployment` path and its approval and verification limits (see [recovery-and-runtime.md](recovery-and-runtime.md)).
+Pending and ImagePull have no recovery template. The restore and memory-profile guides were reviewed at `6c8eea37`, before restore and memory-profile execution existed, so their text still describes baseline context with `restore_not_implemented` and an unimplemented memory API. The implemented templates and their checks are in [recovery-and-runtime.md](recovery-and-runtime.md); a content update needs a new guide version under the [update rules](#update-a-guide). Scaling guidance documents the bounded `scale_deployment` path and its approval and verification limits.
 
 ### Bounds and corpus checker
 
@@ -62,7 +62,7 @@ The index turns one `RunbookCatalog/v1` snapshot into immutable PostgreSQL docum
 
 ### Read API
 
-Protected `GET` routes for Viewer and Operator (anonymous and expired sessions are denied): `/api/knowledge/documents` (current-generation catalog and search, paginated), `/api/knowledge/documents/{document_version_id}`, `/api/knowledge/chunks/{chunk_id}` and `/api/knowledge/index-status`.
+Protected `GET` routes for Viewer and Operator (anonymous and expired sessions are denied): `/api/knowledge/documents` (current-generation catalog and search, paginated), `/api/knowledge/documents/{document_version_id}`, `/api/knowledge/chunks/{chunk_id}?document_version_id=<UUID>` and `/api/knowledge/index-status`.
 
 Exact reads use immutable IDs and never fall back to a current version; retired versions and chunks stay readable. Content is stored as exact UTF-8 bytes and returned as inert text. Search ranks by weighted relevance (title, headings, body) with stable key/version/ID tie-breaks before pagination; every chunk projection includes its document title.
 
@@ -166,7 +166,7 @@ The same **Knowledge index** component appears in Knowledge and Connections. It 
 The diagnosis worker pins one trusted selection per Analysis (`consumer="analysis"`, `request_identity=<analysis id>`) before building the context, and a restart reuses it. The query depends on `DIAGNOSIS_CONTEXT_PROFILE`:
 
 - `e06` (default): the stored Run question.
-- `engine`: the deterministic detector's top family over the stored evidence, if it scores at least the detector threshold of 3.0, maps to that family's diagnosis-guide title as one quoted phrase (`engine.path.RUNBOOK_QUERIES`). Because every chunk is indexed with its document title, the phrase selects that guide's chunks. Without a qualifying family the Run question is kept. Before #173 analysis always used the Run question, which returned `no_matches` in every restore-scenario (R4) evaluation context.
+- `engine`: the deterministic detector's top family over the stored evidence, if it scores at least the detector threshold of 3.0, maps to that family's diagnosis-guide title as one quoted phrase (`engine.path.RUNBOOK_QUERIES`). Because every chunk is indexed with its document title, the phrase selects that guide's chunks. Without a qualifying family the Run question is kept. Before #173 analysis always used the Run question, which returned `no_matches` in every context of the R4 campaign (2026-11-28).
 
 The guide never decides the family. Chunks enter the context as `K` aliases, are cited only in `runbook_citation_ids`, cannot support a finding alone, and are re-resolved against the pinned `KnowledgeRef`. Missing or denied guidance adds a limitation and diagnosis continues. Details: [diagnosis-engine.md#knowledge-guidance-in-the-context](diagnosis-engine.md#knowledge-guidance-in-the-context).
 
@@ -201,7 +201,7 @@ docker compose -f compose.yaml -f compose.knowledge.yaml run --rm -T --no-deps m
 
 ### Local lifecycle acceptance
 
-`scripts/probe-knowledge-index.py` checks authenticated read routes without changing the catalog. `scripts/probe-knowledge-lifecycle.py` checks interruption and restart against a newly migrated, empty, owned loopback database ending in `_test`, in a PostgreSQL container labelled `cloudops.task=pr64-review`. Set `DATABASE_URL`, `COOKIE_SECURE=false` and a loopback `WEB_ORIGIN` in the environment, never as arguments. The probe refuses other labels, non-local or non-test URLs and optimized Python. It restarts the named container, so nothing else may share it.
+`scripts/probe-knowledge-index.py` checks authenticated read routes without changing the catalog. `scripts/probe-knowledge-lifecycle.py` checks interruption and restart against a newly migrated, empty, owned loopback database named `cloudops_pr64_*_test`, in a PostgreSQL container labelled `cloudops.task=pr64-review`. Set `DATABASE_URL`, `COOKIE_SECURE=false` and a loopback `WEB_ORIGIN` in the environment, never as arguments. The probe refuses other labels, non-local or non-test URLs and optimized Python. It restarts the named container, so nothing else may share it.
 
 ```sh
 uv run --project services/backend python scripts/probe-knowledge-lifecycle.py \

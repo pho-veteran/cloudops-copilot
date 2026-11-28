@@ -103,7 +103,7 @@ Browser-through-proxy acceptance must show login, a Secure host-only cookie roun
 
 ### Browser navigation and account boundaries
 
-- Return navigation accepts only `#/queue`, `#/workloads`, `#/connections`, `#/reports` and `#/incidents/<UUID>` with an optional `?run=<UUID>`. Unknown paths, external targets and additional parameters fall back to the queue.
+- Navigation accepts only validated internal routes: `#/queue`, `#/workloads` (optionally with a workload and baseline UUID), `#/connections`, `#/knowledge`, `#/reports` and `#/incidents/<UUID>` with validated Run, evidence, resolution, comparison and plan/execution parameters. Unknown paths, external targets and unknown or malformed parameters fall back to the queue.
 - A 401 removes protected query data, closes pending dialogs and requires sign-in at the same internal route. Signing in reads the selected saved records again; it never retains or replays a pending action. Mutations are never retried automatically.
 - Logout, expiry and account changes discard protected queries, mutation state and dialogs. The transport rejects responses from an earlier authentication generation, including a body that finishes parsing after a new account signs in. A late 401 from an old generation cannot end a new session. A current authenticated 403 shows the permission/CSRF error and does not sign the user out or retry.
 - Leaving a tab suspends its authority and clears protected views. Returning through focus, visibility or page restoration checks `/api/session` before rendering protected data or mutation controls. Failed connectivity shows an explicit retry state. No cookie, CSRF token or principal crosses tabs through localStorage or messages.
@@ -154,7 +154,7 @@ Collection outcomes:
 - Each completed batch stores all catalog outcomes and coverage for CrashLoop/startup, OOM/restarts, traffic latency/errors, Pending and ImagePull. Missing required sources and optional gaps stay distinct. Conditional logs can be `not_applicable`. A fixture never satisfies live pack coverage.
 - Without qualified diagnosis configuration, completed collection ends `insufficient_evidence` / `analysis_unavailable`. When diagnosis is enabled, the [analysis lifecycle](system-design/diagnosis-engine.md#durable-analysis-lifecycle) atomically admits a bounded Analysis; required context gaps still abstain without a call.
 - Only exhausted job/infrastructure failures end `failed` / `collection_failed`. Historical null outcomes remain null.
-- Collection uses the fenced `development_collection_v1` job and its locked attempt budget (at most three). Reads run sequentially, within the four-read maximum, with a 5-second adapter deadline and a 90-second collection deadline per attempt. Adapters bound the actual underlying read; no timed-out read keeps running. The final attempt publishes unavailable source outcomes instead of inventing success. The worker runs this through durable [collection checkpoints](system-design/intake-and-evidence.md#collection-checkpoints) behind a [trusted dispatch permit](system-design/intake-and-evidence.md#dispatchpermitv1).
+- Collection uses the fenced `development_collection_v1` job and its locked attempt budget (at most three). Reads run sequentially, within the four-read maximum, with a 5-second adapter deadline and a 90-second collection deadline per attempt. Previous logs are the exception: their adapter may wait up to 110 seconds for a restarted container, and the collection deadline moves by the wait it used. Adapters bound the actual underlying read; no timed-out read keeps running. The final attempt publishes unavailable source outcomes instead of inventing success. The worker runs this through durable [collection checkpoints](system-design/intake-and-evidence.md#collection-checkpoints) behind a [trusted dispatch permit](system-design/intake-and-evidence.md#dispatchpermitv1).
 
 Storage:
 
@@ -328,8 +328,8 @@ Host backend tests against an already provisioned dedicated database:
 uv sync --project services/backend --frozen
 # Set TEST_DATABASE_URL to your own PostgreSQL psycopg URL ending in /cloudops_test.
 uv run --project services/backend pytest -q services/backend/tests_unit services/backend/tests
-uv run --project services/backend ruff check --config services/backend/pyproject.toml services/backend scripts
-uv run --project services/backend ruff format --check --config services/backend/pyproject.toml services/backend scripts
+uv run --project services/backend ruff check --config services/backend/pyproject.toml services/backend scripts services/krr
+uv run --project services/backend ruff format --check --config services/backend/pyproject.toml services/backend scripts services/krr
 ```
 
 Tests reject a missing or non-test database URL before clearing tables. Do not use a production or shared database whose name merely ends in `_test`. Ordinary background workers must not target the pytest database. The worker-interruption test makes the backend suite take at least 35 seconds. `uv run --project services/backend pytest -q services/backend/tests_unit` runs the configuration suite without PostgreSQL; CI and the Compose test service run both suites.
@@ -362,9 +362,9 @@ npm --prefix apps/web run build
 
 | Classification | Required behavior |
 |---|---|
-| Protected reads | Viewer and Operator read; anonymous/expired get `401 session_expired` |
+| Protected reads (`protected_read`) | Viewer and Operator read and export stored records; anonymous/expired get `401 session_expired`; no domain mutation |
 | Operator domain mutations | Valid Viewer requests get `403 permission_denied` |
-| Protected feature reads/exports | Both roles inspect stored records; no domain mutation |
+| Machine intake (`receive_alertmanager_notification`) | Sender credential only; any browser session, or none, gets `401 intake_unauthorized` |
 | Protected observation (`get_baseline_candidate`, `get_recovery_context`) | Both roles save bounded read-only observation metadata; no execution authority or Kubernetes write |
 | Protected review (`read_plan`) | Both roles get current validity and a session-bound receipt that grants no decision |
 | Session self-service (`logout`) | Either role signs out its own session with valid Origin/CSRF |
@@ -434,7 +434,7 @@ The versioned name-based scope and its UI are in [workload scope](system-design/
 
 - **Baselines:** candidates come from two matching healthy observations at least five seconds apart, valid for five minutes. Confirmation saves UID/digest/actor/time and never patches Kubernetes. Referenced configuration and Secrets are outside the snapshot.
 - **Lifecycle:** queued/executing recovery blocks resolution and reinvestigation. An unknown execution may stay visible in a resolved incident and keeps its lock until trusted proof.
-- **Connection checks:** fixed `cluster`, `database` and `worker` destinations; no request accepts an endpoint or credential.
+- **Connection checks:** fixed `cluster`, `prometheus`, `database` and `worker` destinations; no request accepts an endpoint or credential.
 - **KRR:** the pinned 1.31.1 tool runs against the read-only cluster and Prometheus. The lab has no representative history, so its actual report is `insufficient_data` with tool exit/output digest and null coverage/recommendations.
 - **Recovery:** this lab supports Operator-proposed `scale_deployment`, absolute replicas 1–3. The plan contains source/UID/resourceVersion/before fields, rationale, digest, target epoch and a five-minute expiry. UID/controller/capacity checks run at preview, decision and dispatch. One durable target lock and a thirty-second admission cooldown prevent overlapping changes.
 - **Review receipts** are tied to the current session and expire within sixty seconds. Approval/rejection needs the exact version/digest and a fresh action. Reauthentication invalidates old receipts.
@@ -477,7 +477,7 @@ uv run --project services/backend python scripts/probe-expired-approval.py
 
 - The HTTPS, consumer and restore probes prompt for the Operator and Viewer passwords; expiry and late-writer hosting need Operator only. Automation may use `--password-stdin`. All probes create labeled local records.
 - The expiry probe temporarily uses four-second sessions, restores normal API configuration in `finally`, observes `401 → 409 → 200 → 409`, and proves exactly one execution after a fresh read and explicit approval.
-- Late writer: stop the lab worker, copy `scripts/probe-late-writer.py` into the executor at `/tmp/probe-late-writer.py` and run it there. At `READY`, use the root CLI to enable/exit, propose/read/approve a fresh scale plan through the HTTPS API, and write a JSON object with that queued `execution_id` to `/tmp/e01-late-request.json`. The probe delays only the functional transport; the real fence must cause a Kubernetes precondition denial for the old request. It saves sanitized `/tmp/e01-late-proof.json`; copy it to `tmp/e01-late-proof.json` on the host.
+- Late writer: `scripts/probe-late-writer-host.py` stops the lab worker, copies `scripts/probe-late-writer.py` into the fixed `cloudops-e01-https-executor-1` container and runs it there. At `READY` it uses the root CLI to enable/exit, proposes, reads and approves a fresh scale plan through the HTTPS API, and hands the queued `execution_id` to the probe as `/tmp/e01-late-request.json`. The probe delays only the functional transport; the real fence must cause a Kubernetes precondition denial for the old request. The sanitized proof is copied back to `tmp/e01-late-proof.json` on the host and the worker is started again.
 - With that receipt and the consumer smoke identities, `scripts/probe-local-restore.py` runs a real `pg_dump`/`pg_restore` in this project, revokes restored sessions through the CLI, checks quarantine and unknown history, then requires fresh proof and a new proposal/decision. It resumes the worker and removes its temporary backup only after passing.
 
 The [sanitized browser receipt](evidence/e01-browser-https.json) records the trusted-HTTPS browser exercise. Its temporary CA trust was explicitly approved and removed afterwards.
@@ -747,7 +747,7 @@ python3 "$verifier" verify "$bundle" &&
   python3 "$verifier" verify "$bundle" --loaded
 ```
 
-`verify --loaded` checks every image group in the manifest, so load `lab-images.tar` first for a version 2 bundle. A version 1 bundle holds the core images only.
+`verify --loaded` checks every image group in the manifest, so load `lab-images.tar` first for a version 2 bundle. A version 1 bundle holds the core images only; omit its `lab-images.tar` load.
 
 ### Start and stop
 
@@ -890,7 +890,7 @@ Before freezing a diagnosis campaign:
 
 ### Optional local diagnosis gateway
 
-On Docker Desktop, compose `compose.diagnosis.yaml` followed by `compose.diagnosis-gateway.yaml` to reach an owner-run Windows gateway listening only on `127.0.0.1:20128`. Verify reachability on the actual host before qualification; this route does not port to an arbitrary Linux host or EC2. Keep the profile URL `http://localhost:20128/v1` with explicit `allow_insecure_loopback: true`.
+On Docker Desktop, compose `compose.diagnosis.yaml` followed by `compose.diagnosis-gateway.yaml` to reach an owner-run Windows gateway listening only on `127.0.0.1:20128`. On Linux, including the EC2 lab, the overlay maps `host.docker.internal` to the Docker bridge address, so the forwarder reaches port 20128 there only if an authorized reverse tunnel listens on it; the repository does not provide that tunnel. Verify reachability on the actual host before qualification. Keep the profile URL `http://localhost:20128/v1` with explicit `allow_insecure_loopback: true`.
 
 - The digest-pinned, unprivileged forwarder publishes no ports, has no mounts or credentials and listens only on its network namespace's loopback. Workers, including `compose run --rm` one-shot workers, join that namespace. The API stays on the ordinary network with only the secret-free diagnosis configuration. Inspect environment and mounts before live work.
 - Keep the ordinary worker stopped during a campaign; start only `diagnosis-gateway` and the finite worker phases, and stop the forwarder afterwards. Load or pull its exact image digest separately and keep its image ID and advisory result with the candidate; it is not in the core or lab archives.
@@ -1067,7 +1067,7 @@ Receipts go to the ignored `tmp/release-restore/`; dumps, cookies and other priv
 
 ## EC2 release lab
 
-The single-host EC2 lab (OpenTofu, one owned Linux instance) is documented in [deploy/ec2/README.md](../deploy/ec2/README.md). Build the release package outside EC2 and follow the owned-lab procedures above for scoped K3s, monitoring and writer inputs. The local diagnosis gateway route does not apply there.
+The single-host EC2 lab (OpenTofu, one owned Linux instance) is documented in [deploy/ec2/README.md](../deploy/ec2/README.md). Build the release package outside EC2 and follow the owned-lab procedures above for scoped K3s, monitoring and writer inputs. The local diagnosis gateway reaches a model there only through an authorized reverse tunnel; see [optional local diagnosis gateway](#optional-local-diagnosis-gateway).
 
 ## Troubleshooting
 

@@ -191,7 +191,7 @@ Restart deltas require comparable Pod UID/container kind/name sets and nondecrea
 
 ### Direct observation consumer
 
-`features.workloads.observation_service.observe_direct(workload_id, purpose)` is the internal async entry point for the purposes `baseline_candidate` and `baseline_confirm`. It acquires a real lease and does fresh reads through the same reader and evaluator.
+`features.workloads.observation_service.observe_direct(workload_id, purpose)` is the internal async entry point for the purposes `baseline_candidate`, `baseline_confirm` and `recovery_context` (the [recovery context handoff](#recovery-context-handoff)). It acquires a real lease and does fresh reads through the same reader and evaluator.
 
 Busy returns `budget_exhausted`, and unavailable or partial results never fall back to the dashboard cache. Unknown, inactive and fixture identities return classified failures without an attempt or network read, even when capacity is full; they are not retryable live targets. No public endpoint accepts a destination or raw query. Database availability errors propagate to the entrypoint's error handling and never authorize a cached candidate.
 
@@ -298,7 +298,7 @@ An invalid file stops the API at startup. Rotate the token by updating both file
 | `200` with `counts` | Every alert in the notification settled | Per-alert receipts |
 | `401 intake_unauthorized` | Missing, wrong or repeated `Authorization`, or cookie-only request | Nothing; standard access log only |
 | `503 intake_unavailable` | Intake is not configured | Nothing |
-| `413 intake_too_large`, `415 intake_media_type`, `422 intake_invalid` | Body over 1 MiB, not JSON, or not a valid v4 envelope with 1–100 alerts | Nothing |
+| `413 intake_too_large`, `415 intake_media_type`, `422 intake_invalid` | Body over 1 MiB, content type not `application/json`, or not a valid v4 envelope with 1–100 alerts | Nothing |
 | `503 intake_retry` | At least one alert hit a transient condition | Receipts for every settled alert; retryable receipts where the database allowed them |
 
 Authentication happens before the body is read, and the read stops at 1 MiB. Unauthenticated or malformed requests make no database write, cluster read or model call.
@@ -444,7 +444,7 @@ Requests committed before the request contract keep their original signature; th
 ### Cancellation, resolution and claims
 
 - **Cancel:** an Operator can cancel a `queued` Run, deferred or waiting for a worker. The Run becomes `cancelled`, its Job is retired without an attempt, and a `run_cancelled` activity records the actor and optional reason. Cancelling again returns the same Run. Other states follow the [cancellation boundaries](#cancellation-boundaries).
-- **Resolve:** resolution cancels queued Runs (`incident_resolved`) in the same transaction as the saved snapshot. A Run already collecting may finish and store its evidence; it never reopens the incident or schedules more work.
+- **Resolve:** resolution cancels queued Runs, and `analyzing` or `waiting_for_quota` Runs whose `provider_call` is `none` (`incident_resolved`), in the same transaction as the saved snapshot. A Run already collecting may finish and store its evidence; it never reopens the incident or schedules more work.
 - **Claim:** before each attempt, including a reclaim after lease expiry, the worker rechecks eligibility. A cancelled Run, a resolved incident, a retired workload identity or a blocking execution retires the Job without an attempt. Collector callbacks never change a cancelled Run.
 - **Plans:** a draft plan proposed while a Run waits is invalidated at promotion; one proposed after the Job exists is invalidated at claim. Approval returns `409 run_active` while the incident has a queued or collecting Run, before the review receipt is consumed.
 
@@ -479,10 +479,11 @@ The reader needs namespace-scoped `get/list` on Deployments, ReplicaSets, Pods a
 - Stored state includes safe desired-template image/resource fields, revision identifiers and regular/init container state. Raw environment values, arbitrary labels and annotations, ConfigMap data and Secret contents are excluded.
 - Logs request `timestamps=true`, `sinceTime`, `follow=false`, at most 200 tail lines and 32 KiB. Current/previous identity, container kind and redaction/truncation stay visible. Retained timestamps decide whether output extends past the captured end; collection time alone does not imply late output.
 - One cancellable wall-clock deadline covers the whole source, including body streaming and final identity checks. The shared 5-second source share, 90-second attempt, response-byte, 10-Pod/20-container, 100-event and per-source storage limits apply. Pagination and producer cutoffs publish `partial/truncated` rather than claiming complete coverage. Selection uses stable UID/container order.
+- `kubernetes.logs.previous` is the one exception to the 5-second share ([#172](https://github.com/pho-veteran/cloudops-copilot/pull/172)). A restarted container's previous log is readable only while its restarted instance exists. When the first previous-log read returns not ready, the adapter re-reads the scoped Pod every 2 seconds and reads the log again only when the container is running with a restart count above zero. The wait window is at most 90 seconds and keeps 15 seconds of the source's 110-second budget for the closing scoped reads. The shared 90-second collection deadline moves forward by the window time used, so other sources keep their budget. Once the wait starts, each attempt (time, elapsed milliseconds, container state, restart count, outcome) goes into the container's `attempts` entry of the stored payload and into the worker log; the log is the only record when the source ends unavailable, because an unavailable source stores no payload. A window that ends without a readable log leaves the gap as before.
 
 ### Coverage rules
 
-A proven never-started, never-restarted container can make its log requirement `not_applicable`. A restarted container with missing previous logs remains a gap, mixed successful and missing applicable reads are partial, and truncated required logs keep crash/OOM packs partial. Successful empty events describe the matching retained response, not historical absence. A legacy Run without a captured window yields `not_captured` with no live request.
+A proven never-started, never-restarted container can make its log requirement `not_applicable`. A restarted container with missing previous logs remains a gap after the bounded previous-log wait, mixed successful and missing applicable reads are partial, and truncated required logs keep crash/OOM packs partial. Successful empty events describe the matching retained response, not historical absence. A legacy Run without a captured window yields `not_captured` with no live request.
 
 ### Optional ConfigMap metadata
 
@@ -496,7 +497,7 @@ In **Evidence**, a Kubernetes source shows the original UID, captured window, ti
 
 | Setting | Meaning |
 |---|---|
-| `COLLECTION_SOURCE_MODE` | `development_fixture` (default), `live_kubernetes`, `prometheus` or `live_kubernetes,prometheus`. Set on API and worker. The fixture cannot be combined with live providers. In Kubernetes-only mode, Prometheus slots stay explicit missing traffic coverage |
+| `COLLECTION_SOURCE_MODE` | `development_fixture` (Compose default), `live_kubernetes`, `prometheus`, `live_kubernetes,prometheus` or `none`; unset outside Compose means `none` (no adapters). Set on API and worker. The fixture cannot be combined with live providers. In Kubernetes-only mode, Prometheus slots stay explicit missing traffic coverage |
 | `KUBE_READ_CONFIG` | Reader JSON (`server`, `ca_data`, `token`) |
 | `KUBE_CONFIGMAP_ENABLED=1` | Enables ConfigMap metadata; also grant the reader `get` on the allowed referenced ConfigMap names. Compose forwards it to API and worker |
 
@@ -612,7 +613,7 @@ printf '%s\n%s\n' "$OPERATOR_PASSWORD" "$VIEWER_PASSWORD" |
     --ca tmp/e01-integration/prometheus/ca.crt --password-stdin
 ```
 
-`finite` exposes all six sources, `empty` none, `nonfinite` emits `NaN`, and `gapped` intermittently omits series. After switching mode, restart `metrics-fixture` and create a new Run. To isolate a mode, use `probe-metrics.py --window-minutes 1` and wait for the window to fill; Prometheus lookback can retain a recent sample when a scrape is omitted. The probe creates one incident and Run through the real API and worker, checks the six sources, metadata, timeline, Viewer reads and optional API/worker restart with unchanged evidence IDs and digests, and writes `tmp/prometheus48-receipt.json`.
+`finite` exposes all six sources, `empty` none, `nonfinite` emits `NaN`, and `gapped` intermittently omits series. After switching mode, restart `metrics-fixture`, create a new Run and pass the same mode to `probe-metrics.py --expect` (default `finite`). To isolate a mode, use `probe-metrics.py --window-minutes 1` and wait for the window to fill; Prometheus lookback can retain a recent sample when a scrape is omitted. The probe creates one incident and Run through the real API and worker, checks the six sources, metadata, timeline, Viewer reads and optional API/worker restart with unchanged evidence IDs and digests, and writes `tmp/prometheus48-receipt.json`.
 
 ### Real telemetry in the retained lab
 
@@ -649,13 +650,13 @@ Migration `0009_job_checkpoints` adds `job_checkpoints`, permit evidence on `job
 | Run state | Result |
 | --- | --- |
 | `queued` (including a retry after earlier work) | Cancelled; no new attempt; recorded work stays in history |
-| `waiting_for_quota` with `provider_call = none` | Cancelled before analysis |
-| `waiting_for_quota` with a call in flight or no declared boundary | `409 run_not_cancellable`: "A provider call is already in flight; it cannot be withdrawn." |
+| `waiting_for_quota` or `analyzing` with `provider_call = none` | Cancelled before any provider call |
+| `waiting_for_quota` or `analyzing` with a call in flight or no declared boundary | `409 run_not_cancellable`: "A provider call is already in flight; it cannot be withdrawn." |
 | `collecting` | `409`: collection already started; committed sources remain |
-| `analyzing` | `409`: analysis already started |
 | Finished | `409`: already finished |
+| `cancelled` | Returns the same Run |
 
-Resolving an incident still cancels only queued Runs.
+Resolving an incident cancels queued Runs and `analyzing` or `waiting_for_quota` Runs with `provider_call = none`; a collecting Run may finish.
 
 ### DispatchPermit/v1
 
@@ -667,14 +668,14 @@ Resolving an incident still cancels only queued Runs.
   "authority_id": "<uuid assigned at bootstrap>",
   "generation": 1,
   "mode": "normal",
-  "allowed_job_kinds": ["collection", "recommendation", "recovery_execution"],
+  "allowed_job_kinds": ["analysis", "collection", "recommendation", "recovery_execution"],
   "valid_until": "<UTC time>",
   "issued_at": "<UTC time>",
   "operation": "bootstrap"
 }
 ```
 
-`allowed_job_kinds` lists permit classes. The worker maps `development_collection_v1` → `collection`, `recommendation_report_v1` → `recommendation` and `recovery_execution_v1` → `recovery_execution`. Any other kind is never claimed.
+`allowed_job_kinds` lists permit classes. The trusted mapping in `entrypoints/dispatch.py` sends `diagnosis_analysis_v1` and `diagnosis_probe_v1` → `analysis`; `development_collection_v1`, `recovery_reconciliation_v1` and `recovery_verification_v1` → `collection`; `recommendation_report_v1` → `recommendation`; and `recovery_execution_v1` → `recovery_execution`. Any other kind is never claimed.
 
 Dispatch is denied with a visible reason when the permit is missing (`permit_missing`), unreadable or malformed (`permit_invalid`), expired or older than a generation the reader already saw (`permit_stale`), in recovery mode (`recovery_mode`), or does not list the job's class (`class_denied`). Database rows record which authority and generation admitted an attempt, but no database value grants permission.
 
@@ -697,13 +698,13 @@ $compose run --rm dispatch-admin renew --days 30 --reason "..." --evidence "..."
 
 | Operation | Effect | Generation |
 | --- | --- | --- |
-| `bootstrap --fresh-install` | Normal mode, every class. Never reads PostgreSQL; never inferred from restored rows | 1 |
+| `bootstrap --fresh-install` | Normal mode, every class; validity `--days` (default 30, at most 365). Never reads PostgreSQL; never inferred from restored rows | 1 |
 | `enter-recovery` | Deny every class; waits for in-progress claim, checkpoint and call-start admission boundaries, not for admitted network calls | +1 |
 | `resume --class <class>` | Allow one more class while in recovery mode | +1 |
 | `exit-recovery` | Normal mode, every class | +1 |
-| `renew --days N` | Extend validity (default 30, at most 365); in-flight attempts stay publishable | unchanged |
+| `renew --days N` | Set validity to N days from now (default 30, at most 365); in-flight attempts stay publishable | unchanged |
 
-`status` prints the permit, the current denial, the days remaining (`renewal_due` below 7 days) and the latest 25 audit entries. A collector-only installation needs only the bootstrap and never needs executor or writer credentials. Labs without a permit are upgraded by the same bootstrap; `scripts/bootstrap-integration.py` issues it once for the K3s lab.
+The three mode changes also extend validity to at least 30 days from now. `status` prints the permit, the current denial, the days remaining (`renewal_due` below 7 days) and the latest 25 audit entries. A collector-only installation needs only the bootstrap and never needs executor or writer credentials. Labs without a permit are upgraded by the same bootstrap; `scripts/bootstrap-integration.py` issues it once for the K3s lab.
 
 ### Supported restore order
 
