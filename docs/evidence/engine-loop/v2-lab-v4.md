@@ -1,6 +1,6 @@
 # Milestone report: loop v2 on `lab-v4b`
 
-Part of the [engine improvement loop](../README.md). This report covers loop v2: dataset
+Part of the [engine improvement loop](../../system-design/evaluation.md). This report covers loop v2: dataset
 v2, the engine experiments on its dev split and the one pre-registered run of its sealed
 test split. The test split was scored once, at the final engine commit, and is reported
 whatever the result.
@@ -27,7 +27,7 @@ whatever the result.
 `lab-v4b` changes the scenario mix only, as the fail branch of D4 allows: a missing
 readiness probe in seven trials of eight of every cell that does not need one, a slow
 readiness warm-up on seven of eight traffic faults, and a Secret-reference look-alike
-([dataset v2](../dataset-v2.md#attempt-2-lab-v4b)). Labels, D1-D5, sizes, splits,
+([dataset v2](../../system-design/evaluation.md#attempt-2-lab-v4b)). Labels, D1-D5, sizes, splits,
 dev-check and the host factor are unchanged.
 
 Drops and relabels in `lab-v4b`:

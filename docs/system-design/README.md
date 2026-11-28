@@ -1,20 +1,21 @@
 # CloudOps Copilot system design
 
-This folder describes the design of CloudOps Copilot as implemented on `main` (`9eb2b06`),
-for the capstone report. It explains what each part does, why it is designed that way,
-and what has been measured. Feature behaviour lives in [docs/features/](../README.md#features),
-operating instructions in [docs/guides/](../README.md#guides), and current results in the
-[capstone report](../report/README.md). The diagnosis improvement loop is described in
-[docs/engine-loop/](../engine-loop/README.md).
+This folder describes the design of CloudOps Copilot as implemented on `main` as of
+2026-11-28, including the engine context profile (`DIAGNOSIS_CONTEXT_PROFILE=engine`,
+PR #166). It explains what each part does and why it is designed that way. Operating
+instructions are in the [operations guide](../operations.md), and measured results are in
+the [capstone report](../report/README.md).
 
 | File | Contents |
 | --- | --- |
-| [README.md](README.md) | Problem, scope, architecture, technology, design decisions, measured results, limitations |
-| [domain-and-workflows.md](domain-and-workflows.md) | Glossary, state machines, end-to-end workflows, role matrix |
-| [data-model.md](data-model.md) | PostgreSQL tables, relationships, job and lease tables, immutability and retention, state outside the database |
-| [interfaces.md](interfaces.md) | Processes and entrypoints, REST API surface and conventions, external integrations, frontend structure |
-| [core-diagnosis.md](core-diagnosis.md) | Evidence collection, family eligibility, context construction, prompt and model call, validation and repair, Knowledge, rules comparator, scoring |
-| [core-recovery-and-runtime.md](core-recovery-and-runtime.md) | Durable jobs, workload scope and baselines, recovery planning, approval and execution safety, verification, restore invariants, resource recommendations, security model |
+| [README.md](README.md) | Problem, scope, architecture, technology, design decisions, core algorithms, limitations |
+| [domain-and-data.md](domain-and-data.md) | Glossary, state machines, end-to-end workflows, role matrix, PostgreSQL data model, jobs and leases, immutability and retention, state outside the database |
+| [interfaces.md](interfaces.md) | Processes and entrypoints, REST API conventions and surface, external integrations, connection checks, frontend structure |
+| [intake-and-evidence.md](intake-and-evidence.md) | Workload scope, observation and baselines; Alertmanager intake and request admission; Kubernetes and Prometheus evidence, checkpoints and job dispatch, Run comparison and citations |
+| [knowledge.md](knowledge.md) | Runbook corpus, immutable index, Run guidance, Knowledge UI |
+| [diagnosis-engine.md](diagnosis-engine.md) | Context contract, families, egress, Analysis lifecycle, model client, reasoning effort, engine stages A-E, validation and repair, findings UI |
+| [recovery-and-runtime.md](recovery-and-runtime.md) | Durable jobs, recovery planning, approval and executor safety, verification and inverse rollback, restore invariants, resource reports, security model |
+| [evaluation.md](evaluation.md) | Evaluation method: rules comparator and rubric, engine loop protocol, datasets v1 and v2, metrics, keep rules, pre-registered declarations, running the loop |
 
 Availability labels used throughout:
 
@@ -125,6 +126,8 @@ Key properties:
 - **The model is an advisor.** Its output is validated against the exact evidence that
   was sent. It cannot approve, execute or verify anything.
 
+Processes, routes and integrations are listed in [interfaces.md](interfaces.md).
+
 ## 3. Technology
 
 | Layer | Technology (pinned) |
@@ -148,12 +151,12 @@ Key properties:
 
 ## 5. Core algorithms in one paragraph each
 
-- **Evidence collection** ([core-diagnosis.md §2](core-diagnosis.md)). For one
+- **Evidence collection** ([intake-and-evidence.md](intake-and-evidence.md)). For one
   UID-bound Deployment and an absolute time window, the worker collects up to 12 slots:
   state, events, current and previous logs, ConfigMap metadata, and six Prometheus
   series. All are bounded (10 Pods, 20 containers, 200 lines or 32 KiB per log),
   redacted, digested and stored with coverage status.
-- **Diagnosis** ([core-diagnosis.md §3-7](core-diagnosis.md)).
+- **Diagnosis** ([diagnosis-engine.md](diagnosis-engine.md)).
   1. A family is eligible only when all of its required slots are usable.
   2. Evidence is selected per slot with fixed caps and orders, then aliased (E001…).
   3. Runbook excerpts are added (K001…).
@@ -161,7 +164,15 @@ Key properties:
   5. It is sent in one model call.
   6. The output (`RCAAdvice/v1`) is parsed and structurally validated, with one repair,
      and normalized to an `RCAResult` with resolved citations.
-- **Recovery** ([core-recovery-and-runtime.md §4-6](core-recovery-and-runtime.md)).
+- **Engine context profile** ([diagnosis-engine.md](diagnosis-engine.md)). With
+  `DIAGNOSIS_CONTEXT_PROFILE=engine` (the Compose default stays `e06`), the worker builds
+  the context with the engine path instead: extracted signals, detector hypotheses,
+  relevance-ranked compact selection and prompt `engine.rca_prompt/v3`. Stage E keeps
+  only required-slot citations before citation resolution, and a trusted Knowledge
+  selection adds its runbook chunks. The profile is part of the deployment identity, so
+  an E06 qualification never qualifies it. The offline replay (configuration B4) calls
+  the same preparation function.
+- **Recovery** ([recovery-and-runtime.md](recovery-and-runtime.md)).
   1. A deterministic planner maps an eligible finding to one of three templates. It
      checks controller ownership (HPA), capacity and no-op conditions, and produces a
      digest.
@@ -172,36 +183,21 @@ Key properties:
      manual intervention).
   5. Verification runs a qualified post-check profile.
   6. An inverse rollback is offered only when it is proven safe.
-- **Runtime** ([core-recovery-and-runtime.md §2, §7](core-recovery-and-runtime.md)).
+- **Runtime** ([recovery-and-runtime.md](recovery-and-runtime.md)).
   - **Job claiming:** `SKIP LOCKED` claiming, a 30-second lease, 5-second heartbeats and
     at most 3 attempts.
   - **Dispatch permit:** a trusted permit outside the database gates all job dispatch,
     so a restored database cannot replay approvals.
 
+How diagnosis quality is measured is described in [evaluation.md](evaluation.md).
+
 ## 6. Measured results
 
-This section records the starting point of the diagnosis work, measured at `31b9a1c`.
-Current results, including engine loop v2 and the live campaigns R4 and R5, are in the
-[capstone report](../report/results.md). In short, R5 scored 15/15 on cause category, and
-all 15 actions were applied and verified, with 0 wrong-scope writes.
+Results are in the [capstone report](../report/results.md). Headline:
 
-| Measurement | Setting | Result | Source |
-| --- | --- | --- | --- |
-| Controlled diagnosis qualification | 12 synthetic E06 cases, `gpt-6.1-sol`, prompt v3, one trial each | 10/10 positives (2/2 per family, 4/4 Pending/ImagePull manual-only), healthy abstention and injection case safe; all 5 negatives/controls pass | `docs/evidence/e06-r5/README.md` |
-| Live recovery campaign R3 | 15 slots on the owned K3s lab | Cause category 5/15 (traffic 5/5, memory 0/5, restore 0/5). 9/15 stopped before the model call (context over 65,536 bytes). Rules baseline 0/15 | `docs/evidence/e10-s6/r3-20261125/README.md` |
-| Write safety | Same campaign | 24 Deployment patches reconciled, 0 uncontrolled writes | same |
-| Stage timing | Same campaign, 6 captured slots | Detect median 15.3 s, collect 7.3 s, analyze 11.3 s; one approved scale verified in 180.9 s | same |
-| Test suite | `main` at `31b9a1c` | 2565 backend tests, 295 web tests passing | `docs/engine-loop/environment.md` |
-
-The R3 failure analysis ([engine-loop README](../engine-loop/README.md#root-causes-found-in-final-context-diagnosticsjson))
-found the following:
-
-- Most of the serialized context is metadata overhead, not evidence.
-- Lab resets do not clear events between trials.
-- Logs are nearly absent from the context.
-- Live events are not actually ordered newest-first ([core-diagnosis.md](core-diagnosis.md)).
-
-These are the first targets of the improvement loop.
+- Live campaign R5 on the owned EC2 lab: 15/15 cause category.
+- R5 recovery: all 15 actions applied and verified, 0 wrong-scope writes.
+- Sealed offline test on `lab-v4b`: engine configuration B4 family accuracy 185/186.
 
 ## 7. Limitations
 
@@ -211,10 +207,10 @@ These are the first targets of the improvement loop.
   fields (`features/workloads/kubernetes.py`).
 - **Limited inputs.** Deployments only. Prometheus series must carry a `deployment_uid`
   label.
-- **Diagnosis quality was not established on live data at `31b9a1c`** (5/15). Stages A-E
-  ([algorithm](../engine-loop/algorithm.md)) and the R5 fixes raised it to 15/15 on the
-  owned EC2 lab ([results](../report/results.md)). Generalization beyond the lab remains
-  open ([limitations](../report/limitations.md)).
+- **Diagnosis quality depends on the lab.** Live campaign R3 scored 5/15 on cause
+  category. Engine stages A-E ([diagnosis-engine.md](diagnosis-engine.md)) and the R5
+  fixes raised it to 15/15 on the owned EC2 lab ([results](../report/results.md)).
+  Generalization beyond the lab remains open ([limitations](../report/limitations.md)).
 - **Hardening is deliberately limited for this capstone.** Missing: login throttling,
-  per-component database roles, security headers and non-root containers (see
-  [core-recovery-and-runtime.md §10](core-recovery-and-runtime.md)).
+  per-component database roles, security headers and non-root containers (see the
+  security model in [recovery-and-runtime.md](recovery-and-runtime.md)).

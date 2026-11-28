@@ -15,9 +15,9 @@ release deployment (S2/S7) or the second-operator packet (#126).
 
 | Item | Value |
 | --- | --- |
-| Declaration | Pre-registered in [docs/engine-loop/README.md](../../../engine-loop/README.md#r4-declaration) at `b3c08d5` (ledger `exp-0011`), before any lab-v4 data |
+| Declaration | Pre-registered in [docs/engine-loop/README.md](../../../system-design/evaluation.md#r4-declaration) at `b3c08d5` (ledger `exp-0011`), before any lab-v4 data |
 | Candidate | `8b82a5d690450b67e0bb8290be3282314718e80d` (main after PR #169) |
-| Path | Engine context profile (`engine.context/v1`, `engine.rca_prompt/v3`, `engine.consistency/v2:required_citations`). The phase 4 gate passed on the sealed lab-v4b test ([report](../../../engine-loop/reports/v2-lab-v4.md)) |
+| Path | Engine context profile (`engine.context/v1`, `engine.rca_prompt/v3`, `engine.consistency/v2:required_citations`). The phase 4 gate passed on the sealed lab-v4b test ([report](../../engine-loop/v2-lab-v4.md)) |
 | Environment | Owned recovery lab `cloudops-release-recovery-r4` on EC2 `c5a.2xlarge` `i-071f5554c0c0c803b`, Debian 13 `ami-01757311770dc7690`, us-east-1a, through `deploy/ec2` with OpenTofu 1.13.9 |
 | Stack | The dataset stack `cloudops-engine-lab-v2` was reused after a full engine-lab cleanup and image prune, instead of a second `cloudops-release-r4` stack, to save one provisioning cycle. The R4 install started from that clean host state |
 | Bundle | Built on the lab host from `8b82a5d`; manifest SHA-256 `b1ab6d2fbf24fa16607f2e5a82903abd3290cb4d152fc2904609267eff9a615a`; `release-bundle.py verify` passed before and after image load ([install receipt](install-receipt.json)) |
@@ -26,7 +26,7 @@ release deployment (S2/S7) or the second-operator packet (#126).
 | Approver | `r4-agent-operator`, an Operator account created through the normal account CLI on the R4 lab |
 
 Approvals were made by an automated agent under owner delegation and the
-pre-registered [delegated approval policy](../../../engine-loop/README.md#delegated-approval-policy),
+pre-registered [delegated approval policy](../../../system-design/evaluation.md#delegated-approval-policy),
 not by a human operator. Each decision and its five evaluated conditions are in
 [approval-decisions.json](approval-decisions.json). Whether this satisfies the
 "fresh explicit approval" of #125 is an open owner judgment.

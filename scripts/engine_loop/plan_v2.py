@@ -1,6 +1,6 @@
 """Dataset v2 generator plan, observability check and herring presence check.
 
-The plan is the pre-registered cell table in docs/engine-loop/dataset-v2.md. Every trial
+The plan is the pre-registered cell table in docs/system-design/evaluation.md. Every trial
 has a seed (``<prefix>/<cell>/<index>``), an opaque case id and a split decided here,
 before collection, by ``splits.assign`` over the whole plan. The host is recorded but
 never used for assignment: within each cell even indexes run on the laptop and odd
